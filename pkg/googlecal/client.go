@@ -272,6 +272,18 @@ func (c *Client) UpdateEvent(calendarID, googleID string, ev *models.Event) (str
 		}
 	}
 
+	// Google Calendar API invariant: cannot specify both UseDefault=true and Overrides
+	if gEvent.Reminders != nil {
+		if len(gEvent.Reminders.Overrides) > 0 {
+			gEvent.Reminders.UseDefault = false
+			gEvent.Reminders.ForceSendFields = []string{"UseDefault"}
+		} else {
+			gEvent.Reminders.UseDefault = true
+			gEvent.Reminders.Overrides = nil
+			gEvent.Reminders.NullFields = []string{"Overrides"}
+		}
+	}
+
 	updated, err := c.srv.Events.Update(calendarID, googleID, gEvent).Do()
 	if err != nil {
 		return "", fmt.Errorf("failed to update google event %s: %w", googleID, err)

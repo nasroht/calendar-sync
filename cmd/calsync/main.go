@@ -73,7 +73,7 @@ func main() {
 	}
 
 	fmt.Println("================================================================")
-	fmt.Printf("  calendar-sync : Phase 3 Sync Engine [%s]\n", modeStr)
+	fmt.Printf("  calendar-sync : Phase 3 Sync Engine [%s] - %s\n", modeStr, time.Now().Format("2006-01-02 15:04:05"))
 	fmt.Println("================================================================")
 
 	icloudUser := os.Getenv("ICLOUD_USERNAME")

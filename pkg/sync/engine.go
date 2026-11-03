@@ -218,6 +218,26 @@ func (e *Engine) Plan(ctx context.Context, start, end time.Time, loc *time.Locat
 
 			// Subcase: Google changed, Apple did NOT change -> Push Google -> Apple
 			if googleChanged && !appleChanged {
+				if m.IsImmutable {
+					// Custody events are strictly immutable in Apple Calendar: restore Google to match Apple!
+					workingEv := aEv.Clone()
+					workingEv.Transparency = "transparent"
+					plan.Actions = append(plan.Actions, &SyncAction{
+						Type:           ActionUpdateInGoogle,
+						Direction:      "apple_to_google",
+						Event:          workingEv,
+						Mapping:        m,
+						TargetID:       m.GoogleID,
+						Reason:         "Custody is strictly immutable in Apple -> restoring Google Calendar to match Apple",
+						IsImmutable:    true,
+						IsPrivate:      false,
+						BaseAppleHash:  currAppleHash,
+						BaseGoogleHash: workingEv.ComputeHash(),
+						BaseTimeHash:   aEv.TimeHash(),
+					})
+					continue
+				}
+
 				workingEv := gEv.Clone()
 				isPrivate := rules.IsPrivatePrefix(gEv.Summary)
 				if isPrivate || m.IsPrivateMasked {
@@ -291,8 +311,8 @@ func (e *Engine) Plan(ctx context.Context, start, end time.Time, loc *time.Locat
 
 			// Subcase: BOTH modified concurrently -> Conflict Resolution (LWW)
 			if appleChanged && googleChanged {
-				if aEv.LastModified.After(gEv.LastModified) {
-					// Apple is newer
+				if m.IsImmutable || aEv.LastModified.After(gEv.LastModified) {
+					// Apple is newer, or event is immutable custody (Apple is strictly authoritative)
 					workingEv := gEv.Clone()
 					if m.IsPrivateMasked {
 						workingEv.IsAllDay = aEv.IsAllDay
