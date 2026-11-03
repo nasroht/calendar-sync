@@ -81,11 +81,19 @@ func (c *Client) ListEvents(calendarID string, start, end time.Time) ([]*models.
 
 		ev := &models.Event{
 			GoogleID:    item.Id,
+			GoogleETag:  strings.Trim(item.Etag, `"`),
+			ETag:        strings.Trim(item.Etag, `"`),
 			Origin:      "google",
 			Summary:     item.Summary,
 			Description: item.Description,
 			Location:    item.Location,
 			Recurrence:  item.Recurrence,
+		}
+
+		if item.Updated != "" {
+			if t, err := time.Parse(time.RFC3339, item.Updated); err == nil {
+				ev.LastModified = t
+			}
 		}
 
 		// Check transparency
@@ -135,7 +143,7 @@ func (c *Client) ListEvents(calendarID string, start, end time.Time) ([]*models.
 }
 
 // InsertEvent creates an event in Google Calendar
-func (c *Client) InsertEvent(calendarID string, ev *models.Event) (string, error) {
+func (c *Client) InsertEvent(calendarID string, ev *models.Event) (string, string, error) {
 	gEvent := &calendar.Event{
 		Summary:      ev.Summary,
 		Description:  ev.Description,
@@ -182,17 +190,17 @@ func (c *Client) InsertEvent(calendarID string, ev *models.Event) (string, error
 
 	created, err := c.srv.Events.Insert(calendarID, gEvent).Do()
 	if err != nil {
-		return "", fmt.Errorf("failed to insert google event: %w", err)
+		return "", "", fmt.Errorf("failed to insert google event: %w", err)
 	}
 
-	return created.Id, nil
+	return created.Id, strings.Trim(created.Etag, `"`), nil
 }
 
 // UpdateEvent updates an existing Google Calendar event
-func (c *Client) UpdateEvent(calendarID, googleID string, ev *models.Event) error {
+func (c *Client) UpdateEvent(calendarID, googleID string, ev *models.Event) (string, error) {
 	gEvent, err := c.srv.Events.Get(calendarID, googleID).Do()
 	if err != nil {
-		return fmt.Errorf("failed to get google event %s: %w", googleID, err)
+		return "", fmt.Errorf("failed to get google event %s: %w", googleID, err)
 	}
 
 	gEvent.Summary = ev.Summary
@@ -239,12 +247,12 @@ func (c *Client) UpdateEvent(calendarID, googleID string, ev *models.Event) erro
 		}
 	}
 
-	_, err = c.srv.Events.Update(calendarID, googleID, gEvent).Do()
+	updated, err := c.srv.Events.Update(calendarID, googleID, gEvent).Do()
 	if err != nil {
-		return fmt.Errorf("failed to update google event %s: %w", googleID, err)
+		return "", fmt.Errorf("failed to update google event %s: %w", googleID, err)
 	}
 
-	return nil
+	return strings.Trim(updated.Etag, `"`), nil
 }
 
 // DeleteEvent removes an event from Google Calendar

@@ -25,15 +25,17 @@ const (
 )
 
 type SyncAction struct {
-	Type        ActionType
-	Direction   string // "apple_to_google" or "google_to_apple"
-	Event       *models.Event
-	Mapping     *storage.EventMapping
-	TargetID    string
-	Reason      string
-	IsImmutable bool
-	IsPrivate   bool
-	ContentHash string
+	Type            ActionType
+	Direction       string // "apple_to_google" or "google_to_apple" or "two_way"
+	Event           *models.Event
+	Mapping         *storage.EventMapping
+	TargetID        string
+	Reason          string
+	IsImmutable     bool
+	IsPrivate       bool
+	BaseAppleHash   string
+	BaseGoogleHash  string
+	BaseTimeHash    string
 }
 
 type SyncPlan struct {
@@ -62,39 +64,283 @@ func NewEngine(apple *caldav.Client, google *googlecal.Client, store *storage.St
 	}
 }
 
-// Plan computes all sync actions without performing any side-effects
+// Plan executes Git-style 3-way reconciliation between Apple Calendar, Google Calendar, and SQLite baseline
 func (e *Engine) Plan(ctx context.Context, start, end time.Time, loc *time.Location) (*SyncPlan, error) {
 	plan := &SyncPlan{
 		StartTime: start,
 		EndTime:   end,
 	}
 
-	// 1. Fetch Apple iCloud events
+	// 1. Fetch live Apple events
 	appleEvents, err := e.AppleClient.FetchEvents(e.AppleCalendarURL, start, end)
 	if err != nil {
 		return nil, fmt.Errorf("failed to fetch apple events: %w", err)
 	}
 	plan.AppleEventCount = len(appleEvents)
 
-	// 2. Fetch Google Calendar events (excluding virtual birthday events)
+	// 2. Fetch live Google events (virtual contact birthdays already filtered at client level)
 	googleEvents, err := e.GoogleClient.ListEvents(e.GoogleCalendarID, start, end)
 	if err != nil {
 		return nil, fmt.Errorf("failed to fetch google events: %w", err)
 	}
 	plan.GoogleEventCount = len(googleEvents)
 
+	// Index Apple events by UID
+	appleByUID := make(map[string]*models.Event)
+	for _, ev := range appleEvents {
+		appleByUID[ev.UID] = ev
+	}
+
 	// Index Google events by ID and by AppleUID (if tagged)
-	googleMapByID := make(map[string]*models.Event)
-	googleMapByAppleUID := make(map[string]*models.Event)
+	googleByID := make(map[string]*models.Event)
+	googleByAppleUID := make(map[string]*models.Event)
 	for _, ev := range googleEvents {
-		googleMapByID[ev.GoogleID] = ev
+		googleByID[ev.GoogleID] = ev
 		if ev.Origin == "apple" && ev.UID != "" {
-			googleMapByAppleUID[ev.UID] = ev
+			googleByAppleUID[ev.UID] = ev
 		}
 	}
 
-	// 3. Process Apple -> Google
+	// Track which events have been processed in 3-way pass
+	processedAppleUIDs := make(map[string]bool)
+	processedGoogleIDs := make(map[string]bool)
+
+	// =========================================================================
+	// PASS 1: Reconcile all existing active mappings (The 3-Way Merge Core)
+	// =========================================================================
+	activeMappings, err := e.Store.GetAllActiveMappings()
+	if err != nil {
+		return nil, fmt.Errorf("failed to fetch active mappings: %w", err)
+	}
+
+	for _, m := range activeMappings {
+		aEv, aExists := appleByUID[m.AppleUID]
+		gEv, gExists := googleByID[m.GoogleID]
+
+		if aExists {
+			processedAppleUIDs[m.AppleUID] = true
+		}
+		if gExists {
+			processedGoogleIDs[m.GoogleID] = true
+		}
+
+		// ---------------------------------------------------------------------
+		// Case 1.1: Event exists in BOTH Apple and Google -> 3-Way Diff
+		// ---------------------------------------------------------------------
+		if aExists && gExists {
+			currAppleHash := aEv.ComputeHash()
+			currGoogleHash := gEv.ComputeHash()
+
+			appleChanged := (currAppleHash != m.BaseAppleHash)
+			googleChanged := (currGoogleHash != m.BaseGoogleHash)
+
+			if !appleChanged && !googleChanged {
+				// Neither side changed -> fully in sync
+				plan.Actions = append(plan.Actions, &SyncAction{
+					Type:           ActionSkip,
+					Direction:      "two_way",
+					Event:          gEv,
+					Mapping:        m,
+					TargetID:       m.GoogleID,
+					Reason:         "In sync (both match baseline snapshot)",
+					IsImmutable:    m.IsImmutable,
+					IsPrivate:      m.IsPrivateMasked,
+					BaseAppleHash:  m.BaseAppleHash,
+					BaseGoogleHash: m.BaseGoogleHash,
+					BaseTimeHash:   m.BaseTimeHash,
+				})
+				continue
+			}
+
+			// Subcase: Google changed, Apple did NOT change -> Push Google -> Apple
+			if googleChanged && !appleChanged {
+				workingEv := gEv.Clone()
+				isPrivate := rules.IsPrivatePrefix(gEv.Summary)
+				if isPrivate || m.IsPrivateMasked {
+					rules.ApplyPrivacyMask(workingEv)
+				}
+				workingEv.UID = m.AppleUID
+				workingEv.AppleHref = m.AppleHref
+				workingEv.AppleETag = m.AppleETag
+
+				plan.Actions = append(plan.Actions, &SyncAction{
+					Type:           ActionUpdateInApple,
+					Direction:      "google_to_apple",
+					Event:          workingEv,
+					Mapping:        m,
+					TargetID:       m.AppleUID,
+					Reason:         "Modified in Google Calendar -> updating Apple Hjemme",
+					IsImmutable:    m.IsImmutable,
+					IsPrivate:      isPrivate || m.IsPrivateMasked,
+					BaseAppleHash:  workingEv.ComputeHash(),
+					BaseGoogleHash: currGoogleHash,
+					BaseTimeHash:   gEv.TimeHash(),
+				})
+				continue
+			}
+
+			// Subcase: Apple changed, Google did NOT change -> THE DENTIST SCENARIO!
+			// (e.g. Ex-wife rescheduled dentist appointment on her iPhone)
+			if appleChanged && !googleChanged {
+				workingEv := gEv.Clone()
+
+				// If private masked: preserve Google's private title & notes, but update time!
+				if m.IsPrivateMasked {
+					workingEv.IsAllDay = aEv.IsAllDay
+					workingEv.StartDate = aEv.StartDate
+					workingEv.EndDate = aEv.EndDate
+					workingEv.StartDateTime = aEv.StartDateTime
+					workingEv.EndDateTime = aEv.EndDateTime
+					workingEv.Recurrence = aEv.Recurrence
+				} else {
+					// Public family event: update full summary and time
+					workingEv.Summary = aEv.Summary
+					workingEv.Description = aEv.Description
+					workingEv.Location = aEv.Location
+					workingEv.IsAllDay = aEv.IsAllDay
+					workingEv.StartDate = aEv.StartDate
+					workingEv.EndDate = aEv.EndDate
+					workingEv.StartDateTime = aEv.StartDateTime
+					workingEv.EndDateTime = aEv.EndDateTime
+					workingEv.Recurrence = aEv.Recurrence
+				}
+
+				plan.Actions = append(plan.Actions, &SyncAction{
+					Type:           ActionUpdateInGoogle,
+					Direction:      "apple_to_google",
+					Event:          workingEv,
+					Mapping:        m,
+					TargetID:       m.GoogleID,
+					Reason:         "Modified in Apple Hjemme (ex-wife/family) -> updating Google Calendar",
+					IsImmutable:    m.IsImmutable,
+					IsPrivate:      m.IsPrivateMasked,
+					BaseAppleHash:  currAppleHash,
+					BaseGoogleHash: workingEv.ComputeHash(),
+					BaseTimeHash:   aEv.TimeHash(),
+				})
+				continue
+			}
+
+			// Subcase: BOTH modified concurrently -> Conflict Resolution (LWW)
+			if appleChanged && googleChanged {
+				if aEv.LastModified.After(gEv.LastModified) {
+					// Apple is newer
+					workingEv := gEv.Clone()
+					if m.IsPrivateMasked {
+						workingEv.IsAllDay = aEv.IsAllDay
+						workingEv.StartDate = aEv.StartDate
+						workingEv.EndDate = aEv.EndDate
+						workingEv.StartDateTime = aEv.StartDateTime
+						workingEv.EndDateTime = aEv.EndDateTime
+					} else {
+						workingEv.Summary = aEv.Summary
+						workingEv.Description = aEv.Description
+						workingEv.Location = aEv.Location
+						workingEv.IsAllDay = aEv.IsAllDay
+						workingEv.StartDate = aEv.StartDate
+						workingEv.EndDate = aEv.EndDate
+						workingEv.StartDateTime = aEv.StartDateTime
+						workingEv.EndDateTime = aEv.EndDateTime
+					}
+					plan.Actions = append(plan.Actions, &SyncAction{
+						Type:           ActionUpdateInGoogle,
+						Direction:      "apple_to_google",
+						Event:          workingEv,
+						Mapping:        m,
+						TargetID:       m.GoogleID,
+						Reason:         "Concurrent edit: Apple is newer (LWW) -> updating Google Calendar",
+						IsImmutable:    m.IsImmutable,
+						IsPrivate:      m.IsPrivateMasked,
+						BaseAppleHash:  currAppleHash,
+						BaseGoogleHash: workingEv.ComputeHash(),
+						BaseTimeHash:   aEv.TimeHash(),
+					})
+				} else {
+					// Google is newer
+					workingEv := gEv.Clone()
+					isPrivate := rules.IsPrivatePrefix(gEv.Summary)
+					if isPrivate || m.IsPrivateMasked {
+						rules.ApplyPrivacyMask(workingEv)
+					}
+					workingEv.UID = m.AppleUID
+					workingEv.AppleHref = m.AppleHref
+
+					plan.Actions = append(plan.Actions, &SyncAction{
+						Type:           ActionUpdateInApple,
+						Direction:      "google_to_apple",
+						Event:          workingEv,
+						Mapping:        m,
+						TargetID:       m.AppleUID,
+						Reason:         "Concurrent edit: Google is newer (LWW) -> updating Apple Hjemme",
+						IsImmutable:    m.IsImmutable,
+						IsPrivate:      isPrivate || m.IsPrivateMasked,
+						BaseAppleHash:  workingEv.ComputeHash(),
+						BaseGoogleHash: currGoogleHash,
+						BaseTimeHash:   gEv.TimeHash(),
+					})
+				}
+				continue
+			}
+		}
+
+		// ---------------------------------------------------------------------
+		// Case 1.2: Exists in Google, but MISSING in Apple (Deleted on iPhone)
+		// ---------------------------------------------------------------------
+		if !aExists && gExists {
+			if m.IsImmutable {
+				// Kid custody is immutable in Apple; if outside window or missing, skip
+				continue
+			}
+			// Event was deleted in Apple -> propagate deletion to Google
+			plan.Actions = append(plan.Actions, &SyncAction{
+				Type:        ActionDeleteInGoogle,
+				Direction:   "apple_to_google",
+				Event:       gEv,
+				Mapping:     m,
+				TargetID:    m.GoogleID,
+				Reason:      "Deleted in Apple Hjemme -> deleting from Google Calendar (tombstone)",
+				IsImmutable: false,
+			})
+			continue
+		}
+
+		// ---------------------------------------------------------------------
+		// Case 1.3: Exists in Apple, but MISSING in Google (Deleted on Android)
+		// ---------------------------------------------------------------------
+		if aExists && !gExists {
+			if m.IsImmutable {
+				// Kid custody invariant: NEVER delete custody in Apple!
+				continue
+			}
+			// Event was deleted in Google -> propagate deletion to Apple
+			plan.Actions = append(plan.Actions, &SyncAction{
+				Type:        ActionDeleteInApple,
+				Direction:   "google_to_apple",
+				Event:       aEv,
+				Mapping:     m,
+				TargetID:    m.AppleUID,
+				Reason:      "Deleted in Google Calendar -> deleting from Apple Hjemme (tombstone)",
+				IsImmutable: false,
+			})
+			continue
+		}
+	}
+
+	// =========================================================================
+	// PASS 2: Discover brand new Apple events (Created in Apple Hjemme)
+	// =========================================================================
 	for _, aEv := range appleEvents {
+		if processedAppleUIDs[aEv.UID] {
+			continue
+		}
+
+		// Anti-zombie safeguard: check if this Apple UID was previously deleted
+		tomb, err := e.Store.GetTombstoneByAppleUID(aEv.UID)
+		if err == nil && tomb != nil {
+			// Tombstone active: do not resurrect
+			continue
+		}
+
 		workingEv := aEv.Clone()
 		isPrivate := rules.IsPrivatePrefix(aEv.Summary)
 		shouldSync, targetTransparency, isImmutable, reason := rules.ShouldSyncAppleToGoogle(workingEv, start, loc)
@@ -111,89 +357,50 @@ func (e *Engine) Plan(ctx context.Context, start, end time.Time, loc *time.Locat
 		workingEv.Transparency = targetTransparency
 		workingEv.IsImmutable = isImmutable
 
-		// Compute hash from source event before masking so updates are detected
-		contentHash := aEv.ComputeHash()
-		mapping, err := e.Store.GetByAppleUID(workingEv.UID)
-		if err != nil {
-			return nil, fmt.Errorf("error reading mapping for Apple UID %s: %w", workingEv.UID, err)
+		// Check if already in Google by tag
+		if existingG, found := googleByAppleUID[workingEv.UID]; found {
+			processedGoogleIDs[existingG.GoogleID] = true
+			plan.Actions = append(plan.Actions, &SyncAction{
+				Type:           ActionSkip,
+				Direction:      "apple_to_google",
+				Event:          workingEv,
+				TargetID:       existingG.GoogleID,
+				Reason:         "Already linked in Google via extended property; baseline established",
+				IsImmutable:    isImmutable,
+				IsPrivate:      isPrivate,
+				BaseAppleHash:  workingEv.ComputeHash(),
+				BaseGoogleHash: existingG.ComputeHash(),
+				BaseTimeHash:   workingEv.TimeHash(),
+			})
+			continue
 		}
 
-		privateStr := ""
-		if isPrivate {
-			privateStr = " [PRIVATE MASKED]"
-		}
-
-		if mapping == nil {
-			// Check if already present in Google with the matching Apple UID property
-			if existingG, found := googleMapByAppleUID[workingEv.UID]; found {
-				gHash := existingG.ComputeHash()
-				if gHash == contentHash {
-					plan.Actions = append(plan.Actions, &SyncAction{
-						Type:        ActionSkip,
-						Direction:   "apple_to_google",
-						Event:       workingEv,
-						TargetID:    existingG.GoogleID,
-						Reason:      "Already exists in Google with identical content; linking state",
-						IsImmutable: isImmutable,
-						IsPrivate:   isPrivate,
-						ContentHash: contentHash,
-					})
-				} else {
-					plan.Actions = append(plan.Actions, &SyncAction{
-						Type:        ActionUpdateInGoogle,
-						Direction:   "apple_to_google",
-						Event:       workingEv,
-						TargetID:    existingG.GoogleID,
-						Reason:      fmt.Sprintf("Content changed since last sync%s", privateStr),
-						IsImmutable: isImmutable,
-						IsPrivate:   isPrivate,
-						ContentHash: contentHash,
-					})
-				}
-			} else {
-				plan.Actions = append(plan.Actions, &SyncAction{
-					Type:        ActionCreateInGoogle,
-					Direction:   "apple_to_google",
-					Event:       workingEv,
-					Reason:      fmt.Sprintf("New Apple event to sync (Transparency: %s)%s", workingEv.Transparency, privateStr),
-					IsImmutable: isImmutable,
-					IsPrivate:   isPrivate,
-					ContentHash: contentHash,
-				})
-			}
-		} else {
-			// Mapping exists, compare hashes
-			if mapping.ContentHash != contentHash {
-				plan.Actions = append(plan.Actions, &SyncAction{
-					Type:        ActionUpdateInGoogle,
-					Direction:   "apple_to_google",
-					Event:       workingEv,
-					Mapping:     mapping,
-					TargetID:    mapping.GoogleID,
-					Reason:      fmt.Sprintf("Content changed in Apple Calendar%s", privateStr),
-					IsImmutable: isImmutable,
-					IsPrivate:   isPrivate,
-					ContentHash: contentHash,
-				})
-			} else {
-				plan.Actions = append(plan.Actions, &SyncAction{
-					Type:        ActionSkip,
-					Direction:   "apple_to_google",
-					Event:       workingEv,
-					Mapping:     mapping,
-					TargetID:    mapping.GoogleID,
-					Reason:      "Identical content; in sync",
-					IsImmutable: isImmutable,
-					IsPrivate:   isPrivate,
-					ContentHash: contentHash,
-				})
-			}
-		}
+		plan.Actions = append(plan.Actions, &SyncAction{
+			Type:           ActionCreateInGoogle,
+			Direction:      "apple_to_google",
+			Event:          workingEv,
+			Reason:         fmt.Sprintf("New Apple event to sync (Transparency: %s)", workingEv.Transparency),
+			IsImmutable:    isImmutable,
+			IsPrivate:      isPrivate,
+			BaseAppleHash:  workingEv.ComputeHash(),
+			BaseTimeHash:   workingEv.TimeHash(),
+		})
 	}
 
-	// 4. Process Google -> Apple
+	// =========================================================================
+	// PASS 3: Discover brand new Google events (Created on Android / Web)
+	// =========================================================================
 	for _, gEv := range googleEvents {
+		if processedGoogleIDs[gEv.GoogleID] {
+			continue
+		}
 		if gEv.Origin == "apple" {
+			continue
+		}
+
+		// Anti-zombie safeguard: check if this Google ID was previously deleted
+		tomb, err := e.Store.GetTombstoneByGoogleID(gEv.GoogleID)
+		if err == nil && tomb != nil {
 			continue
 		}
 
@@ -212,62 +419,31 @@ func (e *Engine) Plan(ctx context.Context, start, end time.Time, loc *time.Locat
 		workingEv.Transparency = targetTransparency
 		isPrivate := rules.ApplyPrivacyMask(workingEv)
 
-		// Compute hash on the source Google event to detect title/time/location updates
-		contentHash := gEv.ComputeHash()
-
-		mapping, err := e.Store.GetByGoogleID(gEv.GoogleID)
-		if err != nil {
-			return nil, fmt.Errorf("error reading mapping for Google ID %s: %w", gEv.GoogleID, err)
-		}
-
-		privateStr := ""
-		if isPrivate {
-			privateStr = " [PRIVATE MASKED]"
-		}
-
-		if mapping == nil {
-			plan.Actions = append(plan.Actions, &SyncAction{
-				Type:        ActionCreateInApple,
-				Direction:   "google_to_apple",
-				Event:       workingEv,
-				Reason:      fmt.Sprintf("Google event to sync to Apple Hjemme%s", privateStr),
-				IsPrivate:   isPrivate,
-				ContentHash: contentHash,
-			})
-		} else {
-			if mapping.ContentHash != contentHash {
-				plan.Actions = append(plan.Actions, &SyncAction{
-					Type:        ActionUpdateInApple,
-					Direction:   "google_to_apple",
-					Event:       workingEv,
-					Mapping:     mapping,
-					TargetID:    mapping.AppleUID,
-					Reason:      fmt.Sprintf("Google event updated%s", privateStr),
-					IsPrivate:   isPrivate,
-					ContentHash: contentHash,
-				})
-			} else {
-				plan.Actions = append(plan.Actions, &SyncAction{
-					Type:        ActionSkip,
-					Direction:   "google_to_apple",
-					Event:       workingEv,
-					Mapping:     mapping,
-					TargetID:    mapping.AppleUID,
-					Reason:      "Google event already in sync",
-					IsPrivate:   isPrivate,
-					ContentHash: contentHash,
-				})
-			}
-		}
+		plan.Actions = append(plan.Actions, &SyncAction{
+			Type:           ActionCreateInApple,
+			Direction:      "google_to_apple",
+			Event:          workingEv,
+			Reason:         "New Google event to sync to Apple Hjemme",
+			IsPrivate:      isPrivate,
+			BaseGoogleHash: gEv.ComputeHash(),
+			BaseTimeHash:   gEv.TimeHash(),
+		})
 	}
 
 	return plan, nil
 }
 
-// Execute performs the planned actions or displays them if dryRun is true
+// Execute performs the planned actions atomically and updates the baseline state store
 func (e *Engine) Execute(ctx context.Context, plan *SyncPlan, dryRun bool) error {
 	for _, act := range plan.Actions {
 		if act.Type == ActionSkip {
+			// If skip has baseline hashes to record (e.g. initial link), save them
+			if act.Mapping != nil && act.BaseAppleHash != "" {
+				act.Mapping.BaseAppleHash = act.BaseAppleHash
+				act.Mapping.BaseGoogleHash = act.BaseGoogleHash
+				act.Mapping.BaseTimeHash = act.BaseTimeHash
+				_ = e.Store.SaveMapping(act.Mapping)
+			}
 			continue
 		}
 
@@ -277,81 +453,97 @@ func (e *Engine) Execute(ctx context.Context, plan *SyncPlan, dryRun bool) error
 
 		switch act.Type {
 		case ActionCreateInGoogle:
-			gid, err := e.GoogleClient.InsertEvent(e.GoogleCalendarID, act.Event)
+			gid, newETag, err := e.GoogleClient.InsertEvent(e.GoogleCalendarID, act.Event)
 			if err != nil {
 				return fmt.Errorf("failed to create Google event for '%s': %w", act.Event.Summary, err)
 			}
 			act.TargetID = gid
 
 			mapping := &storage.EventMapping{
-				Direction:   act.Direction,
-				AppleUID:    act.Event.UID,
-				AppleHref:   act.Event.AppleHref,
-				AppleETag:   act.Event.AppleETag,
-				GoogleID:    gid,
-				Summary:     act.Event.Summary,
-				ContentHash: act.ContentHash,
-				IsImmutable: act.IsImmutable,
+				AppleUID:        act.Event.UID,
+				AppleHref:       act.Event.AppleHref,
+				AppleETag:       act.Event.AppleETag,
+				GoogleID:        gid,
+				GoogleETag:      newETag,
+				Summary:         act.Event.Summary,
+				BaseAppleHash:   act.BaseAppleHash,
+				BaseGoogleHash:  act.Event.ComputeHash(),
+				BaseTimeHash:    act.BaseTimeHash,
+				IsPrivateMasked: act.IsPrivate,
+				IsImmutable:     act.IsImmutable,
+				Status:          "active",
 			}
 			if err := e.Store.SaveMapping(mapping); err != nil {
 				return fmt.Errorf("failed to save mapping: %w", err)
 			}
-			_ = e.Store.RecordLog(act.Direction, "create", act.Event.UID, gid, act.Event.Summary, act.Reason)
+			_ = e.Store.RecordLog("two_way", "create_in_google", act.Event.UID, gid, act.Event.Summary, act.Reason)
 
 		case ActionUpdateInGoogle:
-			if err := e.GoogleClient.UpdateEvent(e.GoogleCalendarID, act.TargetID, act.Event); err != nil {
+			newETag, err := e.GoogleClient.UpdateEvent(e.GoogleCalendarID, act.TargetID, act.Event)
+			if err != nil {
 				return fmt.Errorf("failed to update Google event %s: %w", act.TargetID, err)
 			}
 			if act.Mapping != nil {
-				act.Mapping.ContentHash = act.ContentHash
-				act.Mapping.Summary = act.Event.Summary
+				act.Mapping.GoogleETag = newETag
+				act.Mapping.BaseAppleHash = act.BaseAppleHash
+				act.Mapping.BaseGoogleHash = act.BaseGoogleHash
+				act.Mapping.BaseTimeHash = act.BaseTimeHash
 				_ = e.Store.SaveMapping(act.Mapping)
 			}
-			_ = e.Store.RecordLog(act.Direction, "update", act.Event.UID, act.TargetID, act.Event.Summary, act.Reason)
+			_ = e.Store.RecordLog("two_way", "update_in_google", act.Event.UID, act.TargetID, act.Event.Summary, act.Reason)
 
 		case ActionCreateInApple:
 			if act.Event.UID == "" || act.Event.UID == act.Event.GoogleID {
 				act.Event.UID = fmt.Sprintf("calsync-%s", act.Event.GoogleID)
 			}
-			if err := e.AppleClient.PutEvent(e.AppleCalendarURL, act.Event); err != nil {
+			newETag, err := e.AppleClient.PutEvent(e.AppleCalendarURL, act.Event)
+			if err != nil {
 				return fmt.Errorf("failed to create Apple event for '%s': %w", act.Event.Summary, err)
 			}
 
 			mapping := &storage.EventMapping{
-				Direction:   act.Direction,
-				AppleUID:    act.Event.UID,
-				GoogleID:    act.Event.GoogleID,
-				Summary:     act.Event.Summary,
-				ContentHash: act.ContentHash,
-				IsImmutable: false,
+				AppleUID:        act.Event.UID,
+				AppleETag:       newETag,
+				GoogleID:        act.Event.GoogleID,
+				GoogleETag:      act.Event.GoogleETag,
+				Summary:         act.Event.Summary,
+				BaseAppleHash:   act.Event.ComputeHash(),
+				BaseGoogleHash:  act.BaseGoogleHash,
+				BaseTimeHash:    act.BaseTimeHash,
+				IsPrivateMasked: act.IsPrivate,
+				IsImmutable:     false,
+				Status:          "active",
 			}
 			if err := e.Store.SaveMapping(mapping); err != nil {
 				return fmt.Errorf("failed to save mapping: %w", err)
 			}
-			_ = e.Store.RecordLog(act.Direction, "create", act.Event.UID, act.Event.GoogleID, act.Event.Summary, act.Reason)
+			_ = e.Store.RecordLog("two_way", "create_in_apple", act.Event.UID, act.Event.GoogleID, act.Event.Summary, act.Reason)
 
 		case ActionUpdateInApple:
 			if act.IsImmutable {
 				return fmt.Errorf("refusing to update immutable event '%s' in Apple Calendar", act.Event.Summary)
 			}
-			if err := e.AppleClient.PutEvent(e.AppleCalendarURL, act.Event); err != nil {
+			newETag, err := e.AppleClient.PutEvent(e.AppleCalendarURL, act.Event)
+			if err != nil {
 				return fmt.Errorf("failed to update Apple event '%s': %w", act.Event.Summary, err)
 			}
 			if act.Mapping != nil {
-				act.Mapping.ContentHash = act.ContentHash
-				act.Mapping.Summary = act.Event.Summary
+				act.Mapping.AppleETag = newETag
+				act.Mapping.BaseAppleHash = act.BaseAppleHash
+				act.Mapping.BaseGoogleHash = act.BaseGoogleHash
+				act.Mapping.BaseTimeHash = act.BaseTimeHash
 				_ = e.Store.SaveMapping(act.Mapping)
 			}
-			_ = e.Store.RecordLog(act.Direction, "update", act.Event.UID, act.Event.GoogleID, act.Event.Summary, act.Reason)
+			_ = e.Store.RecordLog("two_way", "update_in_apple", act.Event.UID, act.Event.GoogleID, act.Event.Summary, act.Reason)
 
 		case ActionDeleteInGoogle:
 			if err := e.GoogleClient.DeleteEvent(e.GoogleCalendarID, act.TargetID); err != nil {
 				return fmt.Errorf("failed to delete Google event %s: %w", act.TargetID, err)
 			}
 			if act.Mapping != nil {
-				_ = e.Store.DeleteMapping(act.Mapping.ID)
+				_ = e.Store.MarkTombstone(act.Mapping.ID)
 			}
-			_ = e.Store.RecordLog(act.Direction, "delete", act.Event.UID, act.TargetID, act.Event.Summary, act.Reason)
+			_ = e.Store.RecordLog("two_way", "delete_in_google", act.Event.UID, act.TargetID, act.Event.Summary, act.Reason)
 
 		case ActionDeleteInApple:
 			if act.IsImmutable {
@@ -361,9 +553,9 @@ func (e *Engine) Execute(ctx context.Context, plan *SyncPlan, dryRun bool) error
 				return fmt.Errorf("failed to delete Apple event: %w", err)
 			}
 			if act.Mapping != nil {
-				_ = e.Store.DeleteMapping(act.Mapping.ID)
+				_ = e.Store.MarkTombstone(act.Mapping.ID)
 			}
-			_ = e.Store.RecordLog(act.Direction, "delete", act.Event.UID, act.Event.GoogleID, act.Event.Summary, act.Reason)
+			_ = e.Store.RecordLog("two_way", "delete_in_apple", act.Event.UID, act.Event.GoogleID, act.Event.Summary, act.Reason)
 		}
 	}
 

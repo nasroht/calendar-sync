@@ -96,6 +96,13 @@ func ParseICSEvent(rawICS string) (*models.Event, error) {
 			ev.Origin = strings.ToLower(strings.TrimSpace(val))
 		case "X-CALSYNC-GOOGLE-ID":
 			ev.GoogleID = strings.TrimSpace(val)
+		case "LAST-MODIFIED":
+			val = strings.TrimSpace(val)
+			if t, err := time.Parse("20060102T150405Z", val); err == nil {
+				ev.LastModified = t
+			} else if t, err := time.Parse("20060102T150405", val); err == nil {
+				ev.LastModified = t
+			}
 		case "DTSTART":
 			isAllDay, dStr, dt, tz := parseICSTime(val, params)
 			ev.IsAllDay = isAllDay

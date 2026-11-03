@@ -315,6 +315,7 @@ func (c *Client) FetchEvents(calendarHref string, start, end time.Time) ([]*mode
 
 			ev.AppleHref = r.Href
 			ev.AppleETag = strings.Trim(ps.Prop.GetETag, `"`)
+			ev.ETag = ev.AppleETag
 			events = append(events, ev)
 		}
 	}
@@ -323,7 +324,8 @@ func (c *Client) FetchEvents(calendarHref string, start, end time.Time) ([]*mode
 }
 
 // PutEvent uploads a new or modified event to the calendar collection via HTTP PUT
-func (c *Client) PutEvent(calendarHref string, ev *models.Event) error {
+// Returns the new ETag and error
+func (c *Client) PutEvent(calendarHref string, ev *models.Event) (string, error) {
 	icsData := GenerateICS(ev)
 	if !strings.HasSuffix(calendarHref, "/") {
 		calendarHref += "/"
@@ -336,16 +338,17 @@ func (c *Client) PutEvent(calendarHref string, ev *models.Event) error {
 
 	resp, err := c.doRequest("PUT", eventEndpoint, "", []byte(icsData), headers)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != 201 && resp.StatusCode != 204 && resp.StatusCode != 200 {
 		body, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("PUT event returned HTTP %d: %s", resp.StatusCode, string(body))
+		return "", fmt.Errorf("PUT event returned HTTP %d: %s", resp.StatusCode, string(body))
 	}
 
-	return nil
+	newETag := strings.Trim(resp.Header.Get("ETag"), `"`)
+	return newETag, nil
 }
 
 // DeleteEvent deletes an event from Apple CalDAV

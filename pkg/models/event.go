@@ -25,6 +25,9 @@ type Event struct {
 	AppleHref     string
 	AppleETag     string
 	GoogleID      string
+	GoogleETag    string
+	ETag          string
+	LastModified  time.Time
 	IsImmutable   bool // If true, must NEVER be modified/deleted in source (kid custody)
 }
 
@@ -38,17 +41,9 @@ func (e *Event) Clone() *Event {
 	return &c
 }
 
-// ComputeHash generates a deterministic SHA-256 hash representing the event contents
-func (e *Event) ComputeHash() string {
+// TimeHash generates a hash based purely on the event's timing (start/end/allday/recurrence)
+func (e *Event) TimeHash() string {
 	var sb strings.Builder
-	sb.WriteString(strings.TrimSpace(e.Summary))
-	sb.WriteString("|")
-	sb.WriteString(strings.TrimSpace(e.Description))
-	sb.WriteString("|")
-	sb.WriteString(strings.TrimSpace(e.Location))
-	sb.WriteString("|")
-	sb.WriteString(e.Transparency)
-	sb.WriteString("|")
 	if e.IsAllDay {
 		sb.WriteString(fmt.Sprintf("allday:%s-%s", e.StartDate, e.EndDate))
 	} else {
@@ -59,6 +54,22 @@ func (e *Event) ComputeHash() string {
 		sb.WriteString(strings.TrimSpace(r))
 		sb.WriteString(";")
 	}
+	h := sha256.Sum256([]byte(sb.String()))
+	return fmt.Sprintf("%x", h)
+}
+
+// ComputeHash generates a deterministic SHA-256 hash representing all event contents
+func (e *Event) ComputeHash() string {
+	var sb strings.Builder
+	sb.WriteString(strings.TrimSpace(e.Summary))
+	sb.WriteString("|")
+	sb.WriteString(strings.TrimSpace(e.Description))
+	sb.WriteString("|")
+	sb.WriteString(strings.TrimSpace(e.Location))
+	sb.WriteString("|")
+	sb.WriteString(e.Transparency)
+	sb.WriteString("|")
+	sb.WriteString(e.TimeHash())
 
 	h := sha256.Sum256([]byte(sb.String()))
 	return fmt.Sprintf("%x", h)
