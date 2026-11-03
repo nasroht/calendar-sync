@@ -52,7 +52,8 @@ func main() {
 	startDateFlag := flag.String("start-date", "2026-11-01", "Start date for sync window (YYYY-MM-DD)")
 	daysFlag := flag.Int("days", 180, "Sync window ahead in days (default: 180)")
 	dbFlag := flag.String("db", "calsync.db", "Path to SQLite database file")
-	appleCalFlag := flag.String("apple-cal", "Hjemme", "Target Apple iCloud calendar name")
+	appleCalFlag := flag.String("apple-cal", "Hjemme", "Target Apple iCloud family calendar name")
+	privateCalFlag := flag.String("private-cal", "Privat iCloud", "Target Apple iCloud private personal calendar name (optional)")
 	googleCalFlag := flag.String("google-cal", "primary", "Target Google calendar ID")
 	credFileFlag := flag.String("credentials", "credentials.json", "Google OAuth credentials.json path")
 	tokenFileFlag := flag.String("token", "token.json", "Google OAuth token.json path")
@@ -135,6 +136,16 @@ func main() {
 	fmt.Println("OK")
 
 	engine := syncpkg.NewEngine(appleClient, googleClient, store, appleCal.Href, *googleCalFlag)
+
+	if *privateCalFlag != "" {
+		privateCal, err := appleClient.FindCalendar(homeHref, *privateCalFlag)
+		if err == nil && privateCal != nil {
+			fmt.Printf("Connected Private Apple Calendar: '%s' (Href: %s)\n", privateCal.DisplayName, privateCal.Href)
+			engine.WithPrivateCalendar(privateCal.Href)
+		} else {
+			fmt.Printf("Note: Private Apple Calendar '%s' not found (running in single-source mode)\n", *privateCalFlag)
+		}
+	}
 
 	runSync := func() {
 		var start time.Time

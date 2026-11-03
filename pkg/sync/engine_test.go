@@ -24,6 +24,11 @@ func NewMockApple() *MockAppleCalendar {
 func (m *MockAppleCalendar) FetchEvents(calendarHref string, start, end time.Time) ([]*models.Event, error) {
 	var res []*models.Event
 	for _, ev := range m.Events {
+		if calendarHref != "" && ev.AppleHref != "" {
+			if !strings.HasPrefix(ev.AppleHref, calendarHref) && !strings.Contains(ev.AppleHref, calendarHref) {
+				continue
+			}
+		}
 		res = append(res, ev.Clone())
 	}
 	return res, nil
@@ -33,6 +38,12 @@ func (m *MockAppleCalendar) PutEvent(calendarHref string, ev *models.Event) (str
 	c := ev.Clone()
 	c.AppleETag = fmt.Sprintf("apple-etag-%d", time.Now().UnixNano())
 	c.ETag = c.AppleETag
+	if c.AppleHref == "" {
+		if !strings.HasSuffix(calendarHref, "/") {
+			calendarHref += "/"
+		}
+		c.AppleHref = calendarHref + c.UID + ".ics"
+	}
 	m.Events[c.UID] = c
 	return c.AppleETag, nil
 }
@@ -1111,6 +1122,211 @@ func TestDatabaseLoss_SelfHealingRecovery(t *testing.T) {
 	for _, a := range planSteady.Actions {
 		if a.Type != ActionSkip {
 			t.Errorf("Expected ActionSkip on steady state, got %v for '%s'", a.Type, a.Event.Summary)
+		}
+	}
+}
+
+func TestMultiSource_OptionARouting(t *testing.T) {
+	tmpDir := t.TempDir()
+	dbPath := filepath.Join(tmpDir, "test_multisource.db")
+	store, err := storage.NewStore(dbPath)
+	if err != nil {
+		t.Fatalf("Failed to open test store: %v", err)
+	}
+	defer store.Close()
+
+	loc, _ := time.LoadLocation("Europe/Oslo")
+	start := time.Date(2026, 11, 1, 0, 0, 0, 0, loc)
+	end := start.AddDate(0, 0, 180)
+	ctx := context.Background()
+
+	mockApple := NewMockApple()
+	mockGoogle := NewMockGoogle()
+
+	familyHref := "/1047470797/calendars/hjemme/"
+	privatHref := "/1047470797/calendars/privat/"
+
+	engine := NewEngine(mockApple, mockGoogle, store, familyHref, "primary").
+		WithPrivateCalendar(privatHref)
+
+	// 1. Apple events setup:
+	// Event in Privat iCloud: "PT Trening" (personal appointment, unmasked)
+	ptUID := "apple-pt-123"
+	mockApple.Events[ptUID] = &models.Event{
+		UID:           ptUID,
+		AppleHref:     privatHref + ptUID + ".ics",
+		AppleETag:     "etag-pt-1",
+		AppleCalendar: "private",
+		Summary:       "PT Trening",
+		Description:   "Møte med personlig trener",
+		StartDateTime: time.Date(2026, 11, 10, 10, 0, 0, 0, loc),
+		EndDateTime:   time.Date(2026, 11, 10, 11, 0, 0, 0, loc),
+		Transparency:  "opaque",
+	}
+
+	// Event in Hjemme: "Foreldremøte" (family event)
+	fmUID := "apple-foreldre-456"
+	mockApple.Events[fmUID] = &models.Event{
+		UID:           fmUID,
+		AppleHref:     familyHref + fmUID + ".ics",
+		AppleETag:     "etag-fm-1",
+		AppleCalendar: "family",
+		Summary:       "Foreldremøte",
+		StartDateTime: time.Date(2026, 11, 12, 18, 0, 0, 0, loc),
+		EndDateTime:   time.Date(2026, 11, 12, 19, 30, 0, 0, loc),
+		Transparency:  "opaque",
+	}
+
+	// 2. Google events setup:
+	// Google Event A: "X Hemmelig lunsj" (Option A prefix -> routes to Privat iCloud unmasked)
+	xGID := "google-x-lunch-789"
+	mockGoogle.Events[xGID] = &models.Event{
+		GoogleID:      xGID,
+		GoogleETag:    "etag-g-x1",
+		Summary:       "X Hemmelig lunsj",
+		Description:   "Lunsj på Theatercaféen",
+		StartDateTime: time.Date(2026, 11, 15, 12, 0, 0, 0, loc),
+		EndDateTime:   time.Date(2026, 11, 15, 13, 0, 0, 0, loc),
+		Transparency:  "opaque",
+	}
+
+	// Google Event B: "Felles kino" (no prefix -> routes to Hjemme)
+	fellesGID := "google-felles-kino-101"
+	mockGoogle.Events[fellesGID] = &models.Event{
+		GoogleID:      fellesGID,
+		GoogleETag:    "etag-g-f1",
+		Summary:       "Felles kino",
+		StartDateTime: time.Date(2026, 11, 16, 17, 0, 0, 0, loc),
+		EndDateTime:   time.Date(2026, 11, 16, 19, 0, 0, 0, loc),
+		Transparency:  "opaque",
+	}
+
+	// =========================================================================
+	// PHASE 1: Plan & Execute initial sync
+	// =========================================================================
+	plan1, err := engine.Plan(ctx, start, end, loc)
+	if err != nil {
+		t.Fatalf("Plan error: %v", err)
+	}
+
+	// Verify planned actions:
+	// - PT Trening -> create in Google (unmasked)
+	// - Foreldremøte -> create in Google
+	// - X Hemmelig lunsj -> create in Apple, CalendarURL = privatHref, Title = "Hemmelig lunsj"
+	// - Felles kino -> create in Apple, CalendarURL = familyHref, Title = "Felles kino"
+	var foundPT, foundFM, foundX, foundFelles bool
+	for _, act := range plan1.Actions {
+		switch act.Type {
+		case ActionCreateInGoogle:
+			if act.Event.Summary == "PT Trening" {
+				foundPT = true
+				if act.Reason != "Personal appointment from Privat iCloud" {
+					t.Errorf("Expected reason 'Personal appointment from Privat iCloud', got '%s'", act.Reason)
+				}
+			}
+			if act.Event.Summary == "Foreldremøte" {
+				foundFM = true
+			}
+		case ActionCreateInApple:
+			if act.Event.Summary == "Hemmelig lunsj" {
+				foundX = true
+				if act.CalendarURL != privatHref {
+					t.Errorf("Expected X event to route to privatHref '%s', got '%s'", privatHref, act.CalendarURL)
+				}
+				if act.TargetCalendar != "private" {
+					t.Errorf("Expected TargetCalendar 'private', got '%s'", act.TargetCalendar)
+				}
+			}
+			if act.Event.Summary == "Felles kino" {
+				foundFelles = true
+				if act.CalendarURL != familyHref {
+					t.Errorf("Expected non-X event to route to familyHref '%s', got '%s'", familyHref, act.CalendarURL)
+				}
+			}
+		}
+	}
+
+	if !foundPT || !foundFM || !foundX || !foundFelles {
+		t.Fatalf("Missing expected actions: PT=%v, FM=%v, X=%v, Felles=%v", foundPT, foundFM, foundX, foundFelles)
+	}
+
+	// Execute Plan 1
+	if err := engine.Execute(ctx, plan1, false); err != nil {
+		t.Fatalf("Execute error: %v", err)
+	}
+
+	// Verify Apple state:
+	// "Hemmelig lunsj" must be in Apple under privatHref and NOT familyHref
+	var appleLunch *models.Event
+	for _, ev := range mockApple.Events {
+		if ev.Summary == "Hemmelig lunsj" {
+			appleLunch = ev
+			break
+		}
+	}
+	if appleLunch == nil {
+		t.Fatalf("Expected 'Hemmelig lunsj' in Apple calendar, not found")
+	}
+	if !strings.HasPrefix(appleLunch.AppleHref, privatHref) {
+		t.Errorf("Expected 'Hemmelig lunsj' AppleHref to start with '%s', got '%s'", privatHref, appleLunch.AppleHref)
+	}
+
+	// Verify Google state:
+	// "PT Trening" must be in Google
+	var googlePT *models.Event
+	for _, ev := range mockGoogle.Events {
+		if ev.Summary == "PT Trening" {
+			googlePT = ev
+			break
+		}
+	}
+	if googlePT == nil {
+		t.Fatalf("Expected 'PT Trening' in Google calendar, not found")
+	}
+
+	// =========================================================================
+	// PHASE 2: Steady state check (subsequent plan should SKIP all)
+	// =========================================================================
+	plan2, err := engine.Plan(ctx, start, end, loc)
+	if err != nil {
+		t.Fatalf("Plan2 error: %v", err)
+	}
+	for _, act := range plan2.Actions {
+		if act.Type != ActionSkip {
+			t.Errorf("Expected ActionSkip in steady state, got %s for '%s' (Reason: %s)", act.Type, act.Event.Summary, act.Reason)
+		}
+	}
+
+	// =========================================================================
+	// PHASE 3: Reschedule personal event in Privat iCloud -> propagates to Google
+	// =========================================================================
+	mockApple.Events[ptUID].StartDateTime = mockApple.Events[ptUID].StartDateTime.Add(2 * time.Hour)
+	mockApple.Events[ptUID].EndDateTime = mockApple.Events[ptUID].EndDateTime.Add(2 * time.Hour)
+	mockApple.Events[ptUID].AppleETag = "etag-pt-2"
+
+	plan3, err := engine.Plan(ctx, start, end, loc)
+	if err != nil {
+		t.Fatalf("Plan3 error: %v", err)
+	}
+	var ptUpdated bool
+	for _, act := range plan3.Actions {
+		if act.Type == ActionUpdateInGoogle && act.Event.Summary == "PT Trening" {
+			ptUpdated = true
+		}
+	}
+	if !ptUpdated {
+		t.Errorf("Expected ActionUpdateInGoogle for 'PT Trening' after Apple reschedule")
+	}
+	if err := engine.Execute(ctx, plan3, false); err != nil {
+		t.Fatalf("Execute3 error: %v", err)
+	}
+
+	// Verify Google has updated start time
+	for _, ev := range mockGoogle.Events {
+		if ev.Summary == "PT Trening" {
+			if !ev.StartDateTime.Equal(mockApple.Events[ptUID].StartDateTime) {
+				t.Errorf("Expected Google PT start %v, got %v", mockApple.Events[ptUID].StartDateTime, ev.StartDateTime)
+			}
 		}
 	}
 }

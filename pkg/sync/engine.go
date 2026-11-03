@@ -35,6 +35,8 @@ type SyncAction struct {
 	BaseAppleHash   string
 	BaseGoogleHash  string
 	BaseTimeHash    string
+	CalendarURL     string // Target Apple calendar collection URL
+	TargetCalendar  string // "family" or "private"
 }
 
 type SyncPlan struct {
@@ -62,7 +64,9 @@ type Engine struct {
 	AppleClient      AppleCalendar
 	GoogleClient     GoogleCalendar
 	Store            *storage.Store
-	AppleCalendarURL string
+	FamilyCalURL     string
+	PrivateCalURL    string
+	AppleCalendarURL string // Fallback alias to FamilyCalURL
 	GoogleCalendarID string
 }
 
@@ -71,9 +75,15 @@ func NewEngine(apple AppleCalendar, google GoogleCalendar, store *storage.Store,
 		AppleClient:      apple,
 		GoogleClient:     google,
 		Store:            store,
+		FamilyCalURL:     appleCalURL,
 		AppleCalendarURL: appleCalURL,
 		GoogleCalendarID: googleCalID,
 	}
+}
+
+func (e *Engine) WithPrivateCalendar(privateCalURL string) *Engine {
+	e.PrivateCalURL = privateCalURL
+	return e
 }
 
 // Plan executes Git-style 3-way reconciliation between Apple Calendar, Google Calendar, and SQLite baseline
@@ -83,10 +93,33 @@ func (e *Engine) Plan(ctx context.Context, start, end time.Time, loc *time.Locat
 		EndTime:   end,
 	}
 
-	// 1. Fetch live Apple events
-	appleEvents, err := e.AppleClient.FetchEvents(e.AppleCalendarURL, start, end)
-	if err != nil {
-		return nil, fmt.Errorf("failed to fetch apple events: %w", err)
+	// 1. Fetch live Apple events from Family Calendar and (optionally) Private iCloud Calendar
+	var appleEvents []*models.Event
+	familyURL := e.FamilyCalURL
+	if familyURL == "" {
+		familyURL = e.AppleCalendarURL
+	}
+
+	if familyURL != "" {
+		fEvents, err := e.AppleClient.FetchEvents(familyURL, start, end)
+		if err != nil {
+			return nil, fmt.Errorf("failed to fetch family apple events: %w", err)
+		}
+		for _, ev := range fEvents {
+			ev.AppleCalendar = "family"
+			appleEvents = append(appleEvents, ev)
+		}
+	}
+
+	if e.PrivateCalURL != "" {
+		pEvents, err := e.AppleClient.FetchEvents(e.PrivateCalURL, start, end)
+		if err != nil {
+			return nil, fmt.Errorf("failed to fetch private apple events: %w", err)
+		}
+		for _, ev := range pEvents {
+			ev.AppleCalendar = "private"
+			appleEvents = append(appleEvents, ev)
+		}
 	}
 	plan.AppleEventCount = len(appleEvents)
 
@@ -377,16 +410,36 @@ func (e *Engine) Plan(ctx context.Context, start, end time.Time, loc *time.Locat
 		}
 
 		workingEv := aEv.Clone()
-		isPrivate := rules.IsPrivatePrefix(aEv.Summary)
-		shouldSync, targetTransparency, isImmutable, reason := rules.ShouldSyncAppleToGoogle(workingEv, start, loc)
-		if !shouldSync {
-			plan.Actions = append(plan.Actions, &SyncAction{
-				Type:      ActionSkip,
-				Direction: "apple_to_google",
-				Event:     aEv,
-				Reason:    reason,
-			})
-			continue
+		var shouldSync bool
+		var targetTransparency string
+		var isImmutable bool
+		var reason string
+		var isPrivate bool
+
+		if aEv.AppleCalendar == "private" {
+			if aEv.Origin == "google" {
+				continue
+			}
+			if !rules.NormalizeToWindow(workingEv, start, loc) {
+				continue
+			}
+			shouldSync = true
+			targetTransparency = "opaque"
+			isImmutable = false
+			isPrivate = false
+			reason = "Personal appointment from Privat iCloud"
+		} else {
+			isPrivate = rules.IsPrivatePrefix(aEv.Summary)
+			shouldSync, targetTransparency, isImmutable, reason = rules.ShouldSyncAppleToGoogle(workingEv, start, loc)
+			if !shouldSync {
+				plan.Actions = append(plan.Actions, &SyncAction{
+					Type:      ActionSkip,
+					Direction: "apple_to_google",
+					Event:     aEv,
+					Reason:    reason,
+				})
+				continue
+			}
 		}
 
 		workingEv.Transparency = targetTransparency
@@ -426,11 +479,16 @@ func (e *Engine) Plan(ctx context.Context, start, end time.Time, loc *time.Locat
 			continue
 		}
 
+		createReason := reason
+		if createReason == "" {
+			createReason = fmt.Sprintf("New Apple event to sync (Transparency: %s)", workingEv.Transparency)
+		}
+
 		plan.Actions = append(plan.Actions, &SyncAction{
 			Type:           ActionCreateInGoogle,
 			Direction:      "apple_to_google",
 			Event:          workingEv,
-			Reason:         fmt.Sprintf("New Apple event to sync (Transparency: %s)", workingEv.Transparency),
+			Reason:         createReason,
 			IsImmutable:    isImmutable,
 			IsPrivate:      isPrivate,
 			BaseAppleHash:  workingEv.ComputeHash(),
@@ -503,14 +561,32 @@ func (e *Engine) Plan(ctx context.Context, start, end time.Time, loc *time.Locat
 		}
 
 		workingEv.Transparency = targetTransparency
-		isPrivate := rules.ApplyPrivacyMask(workingEv)
+
+		isXPrefix := rules.IsPrivatePrefix(gEv.Summary)
+		targetCalURL := familyURL
+		targetCalName := "family"
+		targetReason := "New Google event to sync to Apple Hjemme"
+
+		if isXPrefix && e.PrivateCalURL != "" {
+			// Option A: Prefix X goes to Privat iCloud unmasked!
+			targetCalURL = e.PrivateCalURL
+			targetCalName = "private"
+			targetReason = "Private event (X prefix) -> routed unmasked to Privat iCloud"
+			cleanSummary := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(gEv.Summary, "X "), "x "))
+			workingEv.Summary = cleanSummary
+		} else if isXPrefix {
+			rules.ApplyPrivacyMask(workingEv)
+		}
 
 		plan.Actions = append(plan.Actions, &SyncAction{
 			Type:           ActionCreateInApple,
 			Direction:      "google_to_apple",
 			Event:          workingEv,
-			Reason:         "New Google event to sync to Apple Hjemme",
-			IsPrivate:      isPrivate,
+			CalendarURL:    targetCalURL,
+			TargetCalendar: targetCalName,
+			Reason:         targetReason,
+			IsPrivate:      isXPrefix,
+			BaseAppleHash:  workingEv.ComputeHash(),
 			BaseGoogleHash: gEv.ComputeHash(),
 			BaseTimeHash:   gEv.TimeHash(),
 		})
@@ -579,16 +655,28 @@ func (e *Engine) Execute(ctx context.Context, plan *SyncPlan, dryRun bool) error
 			_ = e.Store.RecordLog("two_way", "update_in_google", act.Event.UID, act.TargetID, act.Event.Summary, act.Reason)
 
 		case ActionCreateInApple:
+			targetCal := act.CalendarURL
+			if targetCal == "" {
+				targetCal = e.FamilyCalURL
+				if targetCal == "" {
+					targetCal = e.AppleCalendarURL
+				}
+			}
 			if act.Event.UID == "" || act.Event.UID == act.Event.GoogleID {
 				act.Event.UID = fmt.Sprintf("calsync-%s", act.Event.GoogleID)
 			}
-			newETag, err := e.AppleClient.PutEvent(e.AppleCalendarURL, act.Event)
+			newETag, err := e.AppleClient.PutEvent(targetCal, act.Event)
 			if err != nil {
 				return fmt.Errorf("failed to create Apple event for '%s': %w", act.Event.Summary, err)
 			}
+			if !strings.HasSuffix(targetCal, "/") {
+				targetCal += "/"
+			}
+			act.Event.AppleHref = fmt.Sprintf("%s%s.ics", targetCal, act.Event.UID)
 
 			mapping := &storage.EventMapping{
 				AppleUID:        act.Event.UID,
+				AppleHref:       act.Event.AppleHref,
 				AppleETag:       newETag,
 				GoogleID:        act.Event.GoogleID,
 				GoogleETag:      act.Event.GoogleETag,
@@ -609,7 +697,20 @@ func (e *Engine) Execute(ctx context.Context, plan *SyncPlan, dryRun bool) error
 			if act.IsImmutable {
 				return fmt.Errorf("refusing to update immutable event '%s' in Apple Calendar", act.Event.Summary)
 			}
-			newETag, err := e.AppleClient.PutEvent(e.AppleCalendarURL, act.Event)
+			targetCal := act.CalendarURL
+			if targetCal == "" && act.Mapping != nil && act.Mapping.AppleHref != "" {
+				lastSlash := strings.LastIndex(act.Mapping.AppleHref, "/")
+				if lastSlash != -1 {
+					targetCal = act.Mapping.AppleHref[:lastSlash+1]
+				}
+			}
+			if targetCal == "" {
+				targetCal = e.FamilyCalURL
+				if targetCal == "" {
+					targetCal = e.AppleCalendarURL
+				}
+			}
+			newETag, err := e.AppleClient.PutEvent(targetCal, act.Event)
 			if err != nil {
 				return fmt.Errorf("failed to update Apple event '%s': %w", act.Event.Summary, err)
 			}
@@ -635,13 +736,24 @@ func (e *Engine) Execute(ctx context.Context, plan *SyncPlan, dryRun bool) error
 			if act.IsImmutable {
 				return fmt.Errorf("refusing to delete immutable event '%s' in Apple Calendar", act.Event.Summary)
 			}
-			if err := e.AppleClient.DeleteEvent(act.Event.AppleHref, act.Event.AppleETag); err != nil {
-				return fmt.Errorf("failed to delete Apple event: %w", err)
+			targetHref := act.Event.AppleHref
+			if targetHref == "" && act.Mapping != nil {
+				targetHref = act.Mapping.AppleHref
+			}
+			if targetHref == "" {
+				targetHref = fmt.Sprintf("%s%s.ics", e.FamilyCalURL, act.TargetID)
+			}
+			etag := act.Event.AppleETag
+			if etag == "" && act.Mapping != nil {
+				etag = act.Mapping.AppleETag
+			}
+			if err := e.AppleClient.DeleteEvent(targetHref, etag); err != nil {
+				return fmt.Errorf("failed to delete Apple event %s: %w", act.TargetID, err)
 			}
 			if act.Mapping != nil {
 				_ = e.Store.MarkTombstone(act.Mapping.ID)
 			}
-			_ = e.Store.RecordLog("two_way", "delete_in_apple", act.Event.UID, act.Event.GoogleID, act.Event.Summary, act.Reason)
+			_ = e.Store.RecordLog("two_way", "delete_in_apple", act.TargetID, "", act.Event.Summary, act.Reason)
 		}
 	}
 

@@ -109,6 +109,9 @@ func (c *Client) ListEvents(calendarID string, start, end time.Time) ([]*models.
 				ev.UID = appleUID
 				ev.Origin = "apple"
 			}
+			if appleCal, exists := item.ExtendedProperties.Private["calsync_apple_cal"]; exists {
+				ev.AppleCalendar = appleCal
+			}
 		}
 
 		if ev.UID == "" {
@@ -175,6 +178,7 @@ func (c *Client) InsertEvent(calendarID string, ev *models.Event) (string, strin
 			Private: map[string]string{
 				"calsync_apple_uid": ev.UID,
 				"calsync_origin":    "apple",
+				"calsync_apple_cal": ev.AppleCalendar,
 			},
 		},
 	}

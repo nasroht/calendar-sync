@@ -28,7 +28,8 @@ type Event struct {
 	GoogleETag    string
 	ETag          string
 	LastModified  time.Time
-	IsImmutable   bool // If true, must NEVER be modified/deleted in source (kid custody)
+	IsImmutable   bool   // If true, must NEVER be modified/deleted in source (kid custody)
+	AppleCalendar string // "family" (Hjemme) or "private" (Privat iCloud)
 }
 
 // Clone creates a shallow copy with a duplicated recurrence slice
