@@ -7,30 +7,22 @@
 - **Google Calendar API (Phase 2):** ✅ VERIFIED
   - Account: `Thor Gmail` (`tingham@gmail.com`)
   - Persistent authorization token stored in `token.json`
-- **Sync Engine & State Store (Phase 3):** ✅ COMPLETED & VERIFIED
-  - **Full Bidirectional Sync (Option A):**
-    - All Apple `Hjemme` events (commitments, sports, family events like *Tante Marta 80-års lag*, etc.) sync to Google Calendar.
-    - All user appointments in Google Calendar sync to Apple `Hjemme`.
-    - Google Contacts virtual vCard birthdays (`eventType == "birthday"`) are automatically excluded from syncing to Apple.
-  - **Privacy Masking ("X " / "x " prefix):**
-    - Any Google Calendar event beginning with `X ` or `x ` is automatically masked when synced to the Apple family calendar:
-      - Title is masked to **`Privat`**
-      - Description and location are wiped clean
-      - Time block is preserved as **`opaque` (Busy)** so the family knows you are unavailable.
-  - **Kid Custody Schedules (`Guttene til TK` / `Guttene til LS`):**
-    - Strictly immutable in Apple (`is_immutable = true`).
-    - Synced to Google as `transparent` (Available/Free) so scheduling tools never block booking availability.
-  - **Window Normalization:**
-    - Default window: From **November 1, 2026** forward **180 days** (through April 30, 2027).
-    - Recurring series (`Guttene til TK`, `Guttene til LS`) have their series start aligned to November 2026 to prevent historical clutter from 2024/2025.
-  - **Unit Tests:** 100% PASS across all packages.
-  - **Dry-Run Verified:** Clean diff planned without side effects.
+- **Sync Engine (Phase 3 — Masterclass 3-Way Reconciliation):** ✅ COMPLETED & VERIFIED
+  - **Git-Style 3-Way Merge Engine (`pkg/sync/engine.go`):**
+    - Evaluates delta on Apple ($\Delta_A = A - S$) and delta on Google ($\Delta_G = G - S$) against the SQLite baseline snapshot ($S$).
+    - **Dentist Scenario Verified:** Changes made in Apple Calendar (e.g. by ex-wife on iPhone) automatically propagate back to your Android phone (Google Calendar).
+    - **Echo Immunity:** Server ETags are captured on write and recorded in SQLite, mathematically killing ping-pong loops.
+    - **Tombstone Ledger:** Deletions transition to tombstones in SQLite, eliminating zombie recreations.
+    - **Field-Level Privacy Projection:** Events with `X ` or `x ` prefix are masked to `Privat` on Apple. If rescheduled in Apple, Google's private title is protected and never erased.
+    - **Kid Custody Invariant:** `Guttene til TK` / `Guttene til LS` remain strictly immutable in Apple Calendar.
+  - **Unit Tests:** 100% PASS across all packages, including automated simulations for `TestDentistScenario` and `TestPrivateMaskingProtection`.
+  - **Compiled Binary:** [`bin/calsync.exe`](file:///C:/Users/nasroht/Documents/Projects%20GH/calendar-sync/bin/calsync.exe).
 
-## Running the Sync
+## How to Run
 ```powershell
-# Live sync
+# 1. Live synchronization (populates baseline & Google Calendar)
 .\bin\calsync.exe -sync
 
-# Continuous background daemon (every 30 minutes)
+# 2. Continuous background daemon (every 30 minutes)
 .\bin\calsync.exe -sync -daemon -interval 30m
 ```
