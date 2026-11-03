@@ -137,14 +137,21 @@ func main() {
 	engine := syncpkg.NewEngine(appleClient, googleClient, store, appleCal.Href, *googleCalFlag)
 
 	runSync := func() {
-		start, err := time.ParseInLocation("2006-01-02", *startDateFlag, loc)
-		if err != nil {
-			log.Fatalf("Invalid start date '%s': %v", *startDateFlag, err)
+		var start time.Time
+		if strings.EqualFold(*startDateFlag, "today") {
+			now := time.Now().In(loc)
+			start = time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, loc)
+		} else {
+			var err error
+			start, err = time.ParseInLocation("2006-01-02", *startDateFlag, loc)
+			if err != nil {
+				log.Fatalf("Invalid start date '%s': %v", *startDateFlag, err)
+			}
 		}
 		end := start.AddDate(0, 0, *daysFlag)
 
 		fmt.Printf("\n--- Planning sync: From %s forward %d days (%s to %s) ---\n",
-			*startDateFlag, *daysFlag, start.Format("2006-01-02"), end.Format("2006-01-02"))
+			start.Format("2006-01-02"), *daysFlag, start.Format("2006-01-02"), end.Format("2006-01-02"))
 		fmt.Println("Policy: Birthdays excluded. Historical events prior to November 2026 excluded.")
 
 		plan, err := engine.Plan(ctx, start, end, loc)

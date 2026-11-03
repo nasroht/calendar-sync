@@ -978,3 +978,139 @@ func TestPrivateMasked_AppleRescheduled_PreservesGoogleTitle(t *testing.T) {
 		t.Fatalf("Expected ActionSkip in steady state, got %+v", plan2.Actions)
 	}
 }
+
+func TestDatabaseLoss_SelfHealingRecovery(t *testing.T) {
+	// Scenario: SQLite database calsync.db is completely lost or deleted.
+	// When a new sync runs against a clean/empty SQLite database:
+	// 1. It must NOT create duplicate events in Google or Apple.
+	// 2. It must re-adopt existing linked events via extended properties & CalDAV tags.
+	// 3. It must re-populate the new SQLite baseline mappings automatically.
+	tmpDir := t.TempDir()
+	dbPath1 := filepath.Join(tmpDir, "store1.db")
+	store1, err := storage.NewStore(dbPath1)
+	if err != nil {
+		t.Fatalf("Failed to create store1: %v", err)
+	}
+
+	loc, _ := time.LoadLocation("Europe/Oslo")
+	start := time.Date(2026, 11, 1, 0, 0, 0, 0, loc)
+	end := start.AddDate(0, 0, 180)
+	ctx := context.Background()
+
+	mockApple := NewMockApple()
+	mockGoogle := NewMockGoogle()
+	engine1 := NewEngine(mockApple, mockGoogle, store1, "/calendars/hjemme/", "primary")
+
+	// 1. Apple event "Erik Gitar"
+	appleUID := "apple-erik-gitar"
+	mockApple.Events[appleUID] = &models.Event{
+		UID:           appleUID,
+		AppleHref:     "/calendars/hjemme/" + appleUID + ".ics",
+		Summary:       "Erik Gitar",
+		StartDateTime: start.AddDate(0, 0, 3).Add(17 * time.Hour),
+		EndDateTime:   start.AddDate(0, 0, 3).Add(18 * time.Hour),
+		Origin:        "apple",
+	}
+
+	// 2. Google event "CrossFit Morning"
+	googleID := "google-crossfit-morning"
+	mockGoogle.Events[googleID] = &models.Event{
+		GoogleID:      googleID,
+		Summary:       "CrossFit Morning",
+		StartDateTime: start.AddDate(0, 0, 4).Add(6 * time.Hour),
+		EndDateTime:   start.AddDate(0, 0, 4).Add(7 * time.Hour),
+		Origin:        "google",
+	}
+
+	// Initial sync with Store 1
+	plan1, err := engine1.Plan(ctx, start, end, loc)
+	if err != nil {
+		t.Fatalf("Plan 1 error: %v", err)
+	}
+	if err := engine1.Execute(ctx, plan1, false); err != nil {
+		t.Fatalf("Execute 1 error: %v", err)
+	}
+
+	// Tag Google event with calsync_apple_uid to simulate Google ExtendedProperties
+	for gid, ev := range mockGoogle.Events {
+		if ev.Summary == "Erik Gitar" {
+			ev.UID = appleUID
+			ev.Origin = "apple"
+			mockGoogle.Events[gid] = ev
+		}
+	}
+
+	// Tag Apple event with calsync-<googleID> and X-CALSYNC-ORIGIN
+	for uid, ev := range mockApple.Events {
+		if ev.Summary == "CrossFit Morning" {
+			ev.GoogleID = googleID
+			ev.Origin = "google"
+			mockApple.Events[uid] = ev
+		}
+	}
+
+	// Verify both calendars have 2 events
+	if len(mockApple.Events) != 2 || len(mockGoogle.Events) != 2 {
+		t.Fatalf("Expected 2 events in each calendar, got Apple: %d, Google: %d",
+			len(mockApple.Events), len(mockGoogle.Events))
+	}
+
+	// =========================================================================
+	// SIMULATE CATASTROPHIC SQLITE LOSS:
+	// store1 is closed, deleted, and replaced by a completely empty store2!
+	// =========================================================================
+	store1.Close()
+
+	dbPath2 := filepath.Join(tmpDir, "store2_fresh.db")
+	store2, err := storage.NewStore(dbPath2)
+	if err != nil {
+		t.Fatalf("Failed to create store2: %v", err)
+	}
+	defer store2.Close()
+
+	// Verify store2 is 100% empty
+	initialMappings, _ := store2.GetAllActiveMappings()
+	if len(initialMappings) != 0 {
+		t.Fatalf("Expected store2 to be completely empty, got %d mappings", len(initialMappings))
+	}
+
+	engine2 := NewEngine(mockApple, mockGoogle, store2, "/calendars/hjemme/", "primary")
+
+	// Plan with fresh empty SQLite
+	planRecovery, err := engine2.Plan(ctx, start, end, loc)
+	if err != nil {
+		t.Fatalf("Recovery plan error: %v", err)
+	}
+
+	// VERIFY: 0 creates in Google, 0 creates in Apple!
+	for _, a := range planRecovery.Actions {
+		if a.Type == ActionCreateInGoogle {
+			t.Errorf("CRITICAL: Self-healing failed: attempted to create duplicate in Google: '%s'", a.Event.Summary)
+		}
+		if a.Type == ActionCreateInApple {
+			t.Errorf("CRITICAL: Self-healing failed: attempted to create duplicate in Apple: '%s'", a.Event.Summary)
+		}
+	}
+
+	// Execute recovery plan to save baseline mappings into store2
+	if err := engine2.Execute(ctx, planRecovery, false); err != nil {
+		t.Fatalf("Recovery execute error: %v", err)
+	}
+
+	// VERIFY: store2 now has restored mappings!
+	restoredMappings, err := store2.GetAllActiveMappings()
+	if err != nil {
+		t.Fatalf("Failed to fetch restored mappings: %v", err)
+	}
+	if len(restoredMappings) != 2 {
+		t.Errorf("Expected 2 mappings re-adopted and saved to store2, got %d", len(restoredMappings))
+	}
+
+	// VERIFY: Subsequent run is 100% steady state
+	planSteady, _ := engine2.Plan(ctx, start, end, loc)
+	for _, a := range planSteady.Actions {
+		if a.Type != ActionSkip {
+			t.Errorf("Expected ActionSkip on steady state, got %v for '%s'", a.Type, a.Event.Summary)
+		}
+	}
+}

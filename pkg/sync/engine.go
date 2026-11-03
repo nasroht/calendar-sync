@@ -3,6 +3,7 @@ package sync
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"calendar-sync/pkg/models"
@@ -96,10 +97,16 @@ func (e *Engine) Plan(ctx context.Context, start, end time.Time, loc *time.Locat
 	}
 	plan.GoogleEventCount = len(googleEvents)
 
-	// Index Apple events by UID
+	// Index Apple events by UID and by GoogleID (if tagged)
 	appleByUID := make(map[string]*models.Event)
+	appleByGoogleID := make(map[string]*models.Event)
 	for _, ev := range appleEvents {
 		appleByUID[ev.UID] = ev
+		if ev.GoogleID != "" {
+			appleByGoogleID[ev.GoogleID] = ev
+		} else if strings.HasPrefix(ev.UID, "calsync-") {
+			appleByGoogleID[strings.TrimPrefix(ev.UID, "calsync-")] = ev
+		}
 	}
 
 	// Index Google events by ID and by AppleUID (if tagged)
@@ -368,15 +375,31 @@ func (e *Engine) Plan(ctx context.Context, start, end time.Time, loc *time.Locat
 		workingEv.Transparency = targetTransparency
 		workingEv.IsImmutable = isImmutable
 
-		// Check if already in Google by tag
+		// Check if already in Google by tag (e.g. SQLite was deleted, but Google already has the event!)
 		if existingG, found := googleByAppleUID[workingEv.UID]; found {
 			processedGoogleIDs[existingG.GoogleID] = true
+			processedAppleUIDs[workingEv.UID] = true
+			newMapping := &storage.EventMapping{
+				AppleUID:        workingEv.UID,
+				AppleHref:       workingEv.AppleHref,
+				AppleETag:       workingEv.AppleETag,
+				GoogleID:        existingG.GoogleID,
+				GoogleETag:      existingG.GoogleETag,
+				Summary:         workingEv.Summary,
+				BaseAppleHash:   workingEv.ComputeHash(),
+				BaseGoogleHash:  existingG.ComputeHash(),
+				BaseTimeHash:    workingEv.TimeHash(),
+				IsPrivateMasked: isPrivate || rules.IsPrivatePrefix(existingG.Summary),
+				IsImmutable:     isImmutable,
+				Status:          "active",
+			}
 			plan.Actions = append(plan.Actions, &SyncAction{
 				Type:           ActionSkip,
 				Direction:      "apple_to_google",
 				Event:          workingEv,
+				Mapping:        newMapping,
 				TargetID:       existingG.GoogleID,
-				Reason:         "Already linked in Google via extended property; baseline established",
+				Reason:         "Re-adopted existing link via extended properties (SQLite baseline restored)",
 				IsImmutable:    isImmutable,
 				IsPrivate:      isPrivate,
 				BaseAppleHash:  workingEv.ComputeHash(),
@@ -416,6 +439,41 @@ func (e *Engine) Plan(ctx context.Context, start, end time.Time, loc *time.Locat
 		}
 
 		workingEv := gEv.Clone()
+
+		// Check if already in Apple by tag (e.g. SQLite was deleted, but Apple already has the event!)
+		if existingA, found := appleByGoogleID[gEv.GoogleID]; found {
+			processedAppleUIDs[existingA.UID] = true
+			processedGoogleIDs[gEv.GoogleID] = true
+			isPrivate := rules.IsPrivatePrefix(gEv.Summary)
+			newMapping := &storage.EventMapping{
+				AppleUID:        existingA.UID,
+				AppleHref:       existingA.AppleHref,
+				AppleETag:       existingA.AppleETag,
+				GoogleID:        gEv.GoogleID,
+				GoogleETag:      gEv.GoogleETag,
+				Summary:         gEv.Summary,
+				BaseAppleHash:   existingA.ComputeHash(),
+				BaseGoogleHash:  gEv.ComputeHash(),
+				BaseTimeHash:    gEv.TimeHash(),
+				IsPrivateMasked: isPrivate,
+				IsImmutable:     false,
+				Status:          "active",
+			}
+			plan.Actions = append(plan.Actions, &SyncAction{
+				Type:           ActionSkip,
+				Direction:      "google_to_apple",
+				Event:          gEv,
+				Mapping:        newMapping,
+				TargetID:       existingA.UID,
+				Reason:         "Re-adopted existing link via CalDAV tags (SQLite baseline restored)",
+				IsPrivate:      isPrivate,
+				BaseAppleHash:  existingA.ComputeHash(),
+				BaseGoogleHash: gEv.ComputeHash(),
+				BaseTimeHash:   gEv.TimeHash(),
+			})
+			continue
+		}
+
 		shouldSync, targetTransparency, reason := rules.ShouldSyncGoogleToApple(workingEv, start, loc)
 		if !shouldSync {
 			plan.Actions = append(plan.Actions, &SyncAction{
