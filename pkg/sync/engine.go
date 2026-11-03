@@ -97,6 +97,15 @@ func (e *Engine) Plan(ctx context.Context, start, end time.Time, loc *time.Locat
 	}
 	plan.GoogleEventCount = len(googleEvents)
 
+	// Normalize recurring series to sync window so recurring events from past years (e.g. 2018, 2024)
+	// are consistently evaluated and synchronized on their active recurrence.
+	for _, ev := range appleEvents {
+		rules.NormalizeToWindow(ev, start, loc)
+	}
+	for _, ev := range googleEvents {
+		rules.NormalizeToWindow(ev, start, loc)
+	}
+
 	// Index Apple events by UID and by GoogleID (if tagged)
 	appleByUID := make(map[string]*models.Event)
 	appleByGoogleID := make(map[string]*models.Event)
@@ -146,7 +155,11 @@ func (e *Engine) Plan(ctx context.Context, start, end time.Time, loc *time.Locat
 		// Case 1.1: Event exists in BOTH Apple and Google -> 3-Way Diff
 		// ---------------------------------------------------------------------
 		if aExists && gExists {
-			currAppleHash := aEv.ComputeHash()
+			workingAppleEv := aEv.Clone()
+			if m.IsImmutable {
+				workingAppleEv.Transparency = "transparent"
+			}
+			currAppleHash := workingAppleEv.ComputeHash()
 			currGoogleHash := gEv.ComputeHash()
 
 			appleChanged := (currAppleHash != m.BaseAppleHash)
@@ -221,6 +234,10 @@ func (e *Engine) Plan(ctx context.Context, start, end time.Time, loc *time.Locat
 					workingEv.StartDateTime = aEv.StartDateTime
 					workingEv.EndDateTime = aEv.EndDateTime
 					workingEv.Recurrence = aEv.Recurrence
+				}
+
+				if m.IsImmutable {
+					workingEv.Transparency = "transparent"
 				}
 
 				plan.Actions = append(plan.Actions, &SyncAction{
