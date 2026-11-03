@@ -26,10 +26,12 @@
     8. `TestPrivateMasked_AppleRescheduled_PreservesGoogleTitle`: Ex-wife moves "Privat" event on Apple -> Google gets new time block while retaining original private title & notes.
     9. `TestAntiZombie_RecreationWithSameTitle`: Recreating event with identical title after deletion doesn't trigger zombie conflict.
     10. `TestKidCustodyImmunity`: Deleting custody on Google refuses to touch custody in Apple.
+    11. `TestDatabaseLoss_SelfHealingRecovery`: Complete SQLite deletion recovery — re-adopts existing remote pairs without duplicates and rebuilds baseline.
   - **Live Dry-Run Verification:**
     - Scanned 108 Apple events from `Hjemme` (Nov 1, 2026 to Apr 30, 2027).
     - Recurrence normalized starting November 2026.
     - Custody tagged `transparent` (Available) and `immutable`.
+    - Rolling window support added via `-start-date today`.
   - **Compiled Binary:** [`bin/calsync.exe`](file:///C:/Users/nasroht/Documents/Projects%20GH/calendar-sync/bin/calsync.exe).
 
 ## How to Run
@@ -40,6 +42,6 @@
 # 2. Dry-run verify steady-state (should output: 0 creates, 0 updates, 0 deletes, 108 skipped)
 .\bin\calsync.exe
 
-# 3. Continuous background daemon (every 30 minutes)
-.\bin\calsync.exe -sync -daemon -interval 30m
+# 3. Continuous background daemon with rolling 180-day window (every 30 minutes)
+.\bin\calsync.exe -sync -daemon -start-date today -interval 30m
 ```
