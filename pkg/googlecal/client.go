@@ -142,6 +142,27 @@ func (c *Client) ListEvents(calendarID string, start, end time.Time) ([]*models.
 	return events, nil
 }
 
+func formatGoogleRecurrence(rules []string) []string {
+	if len(rules) == 0 {
+		return nil
+	}
+	var res []string
+	for _, r := range rules {
+		r = strings.TrimSpace(r)
+		if r == "" {
+			continue
+		}
+		upper := strings.ToUpper(r)
+		if strings.HasPrefix(upper, "RRULE:") || strings.HasPrefix(upper, "EXRULE:") ||
+			strings.HasPrefix(upper, "RDATE:") || strings.HasPrefix(upper, "EXDATE:") {
+			res = append(res, r)
+		} else {
+			res = append(res, "RRULE:"+r)
+		}
+	}
+	return res
+}
+
 // InsertEvent creates an event in Google Calendar
 func (c *Client) InsertEvent(calendarID string, ev *models.Event) (string, string, error) {
 	gEvent := &calendar.Event{
@@ -149,7 +170,7 @@ func (c *Client) InsertEvent(calendarID string, ev *models.Event) (string, strin
 		Description:  ev.Description,
 		Location:     ev.Location,
 		Transparency: ev.Transparency,
-		Recurrence:   ev.Recurrence,
+		Recurrence:   formatGoogleRecurrence(ev.Recurrence),
 		ExtendedProperties: &calendar.EventExtendedProperties{
 			Private: map[string]string{
 				"calsync_apple_uid": ev.UID,
@@ -207,7 +228,7 @@ func (c *Client) UpdateEvent(calendarID, googleID string, ev *models.Event) (str
 	gEvent.Description = ev.Description
 	gEvent.Location = ev.Location
 	gEvent.Transparency = ev.Transparency
-	gEvent.Recurrence = ev.Recurrence
+	gEvent.Recurrence = formatGoogleRecurrence(ev.Recurrence)
 
 	if gEvent.ExtendedProperties == nil {
 		gEvent.ExtendedProperties = &calendar.EventExtendedProperties{}

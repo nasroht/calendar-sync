@@ -51,7 +51,11 @@ func (e *Event) TimeHash() string {
 	}
 	sb.WriteString("|")
 	for _, r := range e.Recurrence {
-		sb.WriteString(strings.TrimSpace(r))
+		norm := strings.TrimSpace(r)
+		if strings.HasPrefix(strings.ToUpper(norm), "RRULE:") {
+			norm = norm[6:]
+		}
+		sb.WriteString(norm)
 		sb.WriteString(";")
 	}
 	h := sha256.Sum256([]byte(sb.String()))

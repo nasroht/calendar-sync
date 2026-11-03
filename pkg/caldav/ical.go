@@ -241,7 +241,15 @@ func GenerateICS(ev *models.Event) string {
 	}
 
 	for _, r := range ev.Recurrence {
-		sb.WriteString(fmt.Sprintf("RRULE:%s\r\n", r))
+		r = strings.TrimSpace(r)
+		if r == "" {
+			continue
+		}
+		if strings.HasPrefix(strings.ToUpper(r), "RRULE:") {
+			sb.WriteString(fmt.Sprintf("%s\r\n", r))
+		} else {
+			sb.WriteString(fmt.Sprintf("RRULE:%s\r\n", r))
+		}
 	}
 
 	// Origin tracking

@@ -58,7 +58,10 @@ func NormalizeToWindow(ev *models.Event, minDate time.Time, loc *time.Location) 
 	}
 
 	// 2. Recurring event: parse RRULE and advance start if before minDate
-	rrule := ev.Recurrence[0]
+	rrule := strings.TrimSpace(ev.Recurrence[0])
+	if strings.HasPrefix(strings.ToUpper(rrule), "RRULE:") {
+		rrule = rrule[6:]
+	}
 	freq := ""
 	interval := 1
 	var untilTime time.Time
