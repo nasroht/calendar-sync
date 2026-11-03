@@ -177,6 +177,12 @@ func ShouldSyncAppleToGoogle(ev *models.Event, minDate time.Time, loc *time.Loca
 		return true, "transparent", true, "Kid custody schedule (transparent / available)"
 	}
 
+	// Privacy Masking (if prefixed with X or x)
+	if IsPrivatePrefix(ev.Summary) {
+		ApplyPrivacyMask(ev)
+		return true, "opaque", false, "Private event (masked to Privat)"
+	}
+
 	// Default for all other family commitments in Hjemme:
 	// Synced to Google as opaque (Busy) so scheduling tools see Thor is unavailable
 	return true, "opaque", false, "Family commitment (busy block)"

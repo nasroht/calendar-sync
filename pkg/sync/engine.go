@@ -96,6 +96,7 @@ func (e *Engine) Plan(ctx context.Context, start, end time.Time, loc *time.Locat
 	// 3. Process Apple -> Google
 	for _, aEv := range appleEvents {
 		workingEv := aEv.Clone()
+		isPrivate := rules.IsPrivatePrefix(aEv.Summary)
 		shouldSync, targetTransparency, isImmutable, reason := rules.ShouldSyncAppleToGoogle(workingEv, start, loc)
 		if !shouldSync {
 			plan.Actions = append(plan.Actions, &SyncAction{
@@ -110,10 +111,16 @@ func (e *Engine) Plan(ctx context.Context, start, end time.Time, loc *time.Locat
 		workingEv.Transparency = targetTransparency
 		workingEv.IsImmutable = isImmutable
 
-		contentHash := workingEv.ComputeHash()
+		// Compute hash from source event before masking so updates are detected
+		contentHash := aEv.ComputeHash()
 		mapping, err := e.Store.GetByAppleUID(workingEv.UID)
 		if err != nil {
 			return nil, fmt.Errorf("error reading mapping for Apple UID %s: %w", workingEv.UID, err)
+		}
+
+		privateStr := ""
+		if isPrivate {
+			privateStr = " [PRIVATE MASKED]"
 		}
 
 		if mapping == nil {
@@ -128,6 +135,7 @@ func (e *Engine) Plan(ctx context.Context, start, end time.Time, loc *time.Locat
 						TargetID:    existingG.GoogleID,
 						Reason:      "Already exists in Google with identical content; linking state",
 						IsImmutable: isImmutable,
+						IsPrivate:   isPrivate,
 						ContentHash: contentHash,
 					})
 				} else {
@@ -136,8 +144,9 @@ func (e *Engine) Plan(ctx context.Context, start, end time.Time, loc *time.Locat
 						Direction:   "apple_to_google",
 						Event:       workingEv,
 						TargetID:    existingG.GoogleID,
-						Reason:      "Content changed since last sync",
+						Reason:      fmt.Sprintf("Content changed since last sync%s", privateStr),
 						IsImmutable: isImmutable,
+						IsPrivate:   isPrivate,
 						ContentHash: contentHash,
 					})
 				}
@@ -146,8 +155,9 @@ func (e *Engine) Plan(ctx context.Context, start, end time.Time, loc *time.Locat
 					Type:        ActionCreateInGoogle,
 					Direction:   "apple_to_google",
 					Event:       workingEv,
-					Reason:      fmt.Sprintf("New Apple event to sync (Transparency: %s)", workingEv.Transparency),
+					Reason:      fmt.Sprintf("New Apple event to sync (Transparency: %s)%s", workingEv.Transparency, privateStr),
 					IsImmutable: isImmutable,
+					IsPrivate:   isPrivate,
 					ContentHash: contentHash,
 				})
 			}
@@ -160,8 +170,9 @@ func (e *Engine) Plan(ctx context.Context, start, end time.Time, loc *time.Locat
 					Event:       workingEv,
 					Mapping:     mapping,
 					TargetID:    mapping.GoogleID,
-					Reason:      "Content changed in Apple Calendar",
+					Reason:      fmt.Sprintf("Content changed in Apple Calendar%s", privateStr),
 					IsImmutable: isImmutable,
+					IsPrivate:   isPrivate,
 					ContentHash: contentHash,
 				})
 			} else {
@@ -173,6 +184,7 @@ func (e *Engine) Plan(ctx context.Context, start, end time.Time, loc *time.Locat
 					TargetID:    mapping.GoogleID,
 					Reason:      "Identical content; in sync",
 					IsImmutable: isImmutable,
+					IsPrivate:   isPrivate,
 					ContentHash: contentHash,
 				})
 			}

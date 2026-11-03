@@ -165,17 +165,23 @@ func main() {
 			switch act.Type {
 			case syncpkg.ActionCreateInGoogle:
 				creates++
-				immStr := ""
+				tagStr := ""
 				if act.IsImmutable {
-					immStr = " [IMMUTABLE CUSTODY]"
+					tagStr = " [IMMUTABLE CUSTODY]"
+				} else if act.IsPrivate {
+					tagStr = " [PRIVATE MASKED]"
 				}
-				fmt.Printf(" [+] CREATE in Google: '%s'%s\n", act.Event.Summary, immStr)
+				fmt.Printf(" [+] CREATE in Google: '%s'%s\n", act.Event.Summary, tagStr)
 				fmt.Printf("     When: %s | Transparency: %s\n", act.Event.DisplayTime(), act.Event.Transparency)
 				fmt.Printf("     Reason: %s\n\n", act.Reason)
 
 			case syncpkg.ActionUpdateInGoogle:
 				updates++
-				fmt.Printf(" [~] UPDATE in Google: '%s' (ID: %s)\n", act.Event.Summary, act.TargetID)
+				tagStr := ""
+				if act.IsPrivate {
+					tagStr = " [PRIVATE MASKED]"
+				}
+				fmt.Printf(" [~] UPDATE in Google: '%s'%s (ID: %s)\n", act.Event.Summary, tagStr, act.TargetID)
 				fmt.Printf("     When: %s | Transparency: %s\n", act.Event.DisplayTime(), act.Event.Transparency)
 				fmt.Printf("     Reason: %s\n\n", act.Reason)
 
