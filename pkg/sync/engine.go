@@ -5,8 +5,6 @@ import (
 	"fmt"
 	"time"
 
-	"calendar-sync/pkg/caldav"
-	"calendar-sync/pkg/googlecal"
 	"calendar-sync/pkg/models"
 	"calendar-sync/pkg/rules"
 	"calendar-sync/pkg/storage"
@@ -46,15 +44,28 @@ type SyncPlan struct {
 	Actions          []*SyncAction
 }
 
+type AppleCalendar interface {
+	FetchEvents(calendarHref string, start, end time.Time) ([]*models.Event, error)
+	PutEvent(calendarHref string, ev *models.Event) (string, error)
+	DeleteEvent(eventHref string, etag string) error
+}
+
+type GoogleCalendar interface {
+	ListEvents(calendarID string, start, end time.Time) ([]*models.Event, error)
+	InsertEvent(calendarID string, ev *models.Event) (string, string, error)
+	UpdateEvent(calendarID, googleID string, ev *models.Event) (string, error)
+	DeleteEvent(calendarID, googleID string) error
+}
+
 type Engine struct {
-	AppleClient      *caldav.Client
-	GoogleClient     *googlecal.Client
+	AppleClient      AppleCalendar
+	GoogleClient     GoogleCalendar
 	Store            *storage.Store
 	AppleCalendarURL string
 	GoogleCalendarID string
 }
 
-func NewEngine(apple *caldav.Client, google *googlecal.Client, store *storage.Store, appleCalURL, googleCalID string) *Engine {
+func NewEngine(apple AppleCalendar, google GoogleCalendar, store *storage.Store, appleCalURL, googleCalID string) *Engine {
 	return &Engine{
 		AppleClient:      apple,
 		GoogleClient:     google,

@@ -2,7 +2,9 @@ package sync
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -10,10 +12,85 @@ import (
 	"calendar-sync/pkg/storage"
 )
 
-func TestDentistScenario(t *testing.T) {
-	// Setup temporary database
+// In-Memory Mock Calendars for testing
+type MockAppleCalendar struct {
+	Events map[string]*models.Event // keyed by UID
+}
+
+func NewMockApple() *MockAppleCalendar {
+	return &MockAppleCalendar{Events: make(map[string]*models.Event)}
+}
+
+func (m *MockAppleCalendar) FetchEvents(calendarHref string, start, end time.Time) ([]*models.Event, error) {
+	var res []*models.Event
+	for _, ev := range m.Events {
+		res = append(res, ev.Clone())
+	}
+	return res, nil
+}
+
+func (m *MockAppleCalendar) PutEvent(calendarHref string, ev *models.Event) (string, error) {
+	c := ev.Clone()
+	c.AppleETag = fmt.Sprintf("apple-etag-%d", time.Now().UnixNano())
+	c.ETag = c.AppleETag
+	m.Events[c.UID] = c
+	return c.AppleETag, nil
+}
+
+func (m *MockAppleCalendar) DeleteEvent(eventHref string, etag string) error {
+	for uid, ev := range m.Events {
+		if ev.AppleHref == eventHref || strings.Contains(eventHref, uid) {
+			delete(m.Events, uid)
+			return nil
+		}
+	}
+	return nil
+}
+
+type MockGoogleCalendar struct {
+	Events map[string]*models.Event // keyed by GoogleID
+}
+
+func NewMockGoogle() *MockGoogleCalendar {
+	return &MockGoogleCalendar{Events: make(map[string]*models.Event)}
+}
+
+func (m *MockGoogleCalendar) ListEvents(calendarID string, start, end time.Time) ([]*models.Event, error) {
+	var res []*models.Event
+	for _, ev := range m.Events {
+		res = append(res, ev.Clone())
+	}
+	return res, nil
+}
+
+func (m *MockGoogleCalendar) InsertEvent(calendarID string, ev *models.Event) (string, string, error) {
+	c := ev.Clone()
+	if c.GoogleID == "" {
+		c.GoogleID = fmt.Sprintf("gid-%d", len(m.Events)+1)
+	}
+	c.GoogleETag = fmt.Sprintf("google-etag-%d", time.Now().UnixNano())
+	c.ETag = c.GoogleETag
+	m.Events[c.GoogleID] = c
+	return c.GoogleID, c.GoogleETag, nil
+}
+
+func (m *MockGoogleCalendar) UpdateEvent(calendarID, googleID string, ev *models.Event) (string, error) {
+	c := ev.Clone()
+	c.GoogleID = googleID
+	c.GoogleETag = fmt.Sprintf("google-etag-%d", time.Now().UnixNano())
+	c.ETag = c.GoogleETag
+	m.Events[googleID] = c
+	return c.GoogleETag, nil
+}
+
+func (m *MockGoogleCalendar) DeleteEvent(calendarID, googleID string) error {
+	delete(m.Events, googleID)
+	return nil
+}
+
+func TestOfflineBatchBurst_EndToEnd(t *testing.T) {
 	tmpDir := t.TempDir()
-	dbPath := filepath.Join(tmpDir, "test_dentist.db")
+	dbPath := filepath.Join(tmpDir, "test_burst.db")
 	store, err := storage.NewStore(dbPath)
 	if err != nil {
 		t.Fatalf("Failed to open test store: %v", err)
@@ -23,165 +100,881 @@ func TestDentistScenario(t *testing.T) {
 	loc, _ := time.LoadLocation("Europe/Oslo")
 	start := time.Date(2026, 11, 1, 0, 0, 0, 0, loc)
 	end := start.AddDate(0, 0, 180)
+	ctx := context.Background()
 
-	// Step 1: Initial event created in Google for Thursday at 10:00
-	thursday10, _ := time.ParseInLocation("2006-01-02 15:04", "2026-11-05 10:00", loc)
-	thursday11, _ := time.ParseInLocation("2006-01-02 15:04", "2026-11-05 11:00", loc)
+	mockApple := NewMockApple()
+	mockGoogle := NewMockGoogle()
 
-	gEv := &models.Event{
-		GoogleID:      "google-dentist-1",
-		UID:           "calsync-google-dentist-1",
-		Summary:       "Tannlege Erik",
-		StartDateTime: thursday10,
-		EndDateTime:   thursday11,
+	engine := NewEngine(mockApple, mockGoogle, store, "/calendars/hjemme/", "primary")
+
+	// =========================================================================
+	// Initial State: 4 events exist in both calendars and are in sync
+	// =========================================================================
+	baseTime := time.Date(2026, 11, 5, 10, 0, 0, 0, loc)
+
+	for i := 1; i <= 4; i++ {
+		uid := fmt.Sprintf("event-uid-%d", i)
+		gid := fmt.Sprintf("google-id-%d", i)
+		summary := fmt.Sprintf("Meeting %d", i)
+
+		st := baseTime.AddDate(0, 0, i)
+		et := st.Add(1 * time.Hour)
+
+		aEv := &models.Event{
+			UID:           uid,
+			AppleHref:     fmt.Sprintf("/calendars/hjemme/%s.ics", uid),
+			AppleETag:     "init-etag",
+			Summary:       summary,
+			StartDateTime: st,
+			EndDateTime:   et,
+			TimeZone:      "Europe/Oslo",
+			Origin:        "apple",
+			LastModified:  baseTime,
+		}
+		gEv := &models.Event{
+			GoogleID:      gid,
+			GoogleETag:    "init-etag",
+			UID:           uid,
+			Summary:       summary,
+			StartDateTime: st,
+			EndDateTime:   et,
+			TimeZone:      "Europe/Oslo",
+			Origin:        "apple",
+			LastModified:  baseTime,
+		}
+
+		mockApple.Events[uid] = aEv
+		mockGoogle.Events[gid] = gEv
+
+		_ = store.SaveMapping(&storage.EventMapping{
+			AppleUID:       uid,
+			AppleHref:      aEv.AppleHref,
+			AppleETag:      aEv.AppleETag,
+			GoogleID:       gid,
+			GoogleETag:     gEv.GoogleETag,
+			Summary:        summary,
+			BaseAppleHash:  aEv.ComputeHash(),
+			BaseGoogleHash: gEv.ComputeHash(),
+			BaseTimeHash:   gEv.TimeHash(),
+			Status:         "active",
+		})
+	}
+
+	// =========================================================================
+	// Simulated Offline Chaos (many things happen before sync runs):
+	// 1. Event 1: untouched.
+	// 2. Event 2: Ex-wife moves Meeting 2 in Apple Calendar from 10:00 to 14:00.
+	// 3. Event 3: Thor moves Meeting 3 in Google Calendar from 10:00 to 16:00.
+	// 4. Event 4: Ex-wife deletes Meeting 4 in Apple Calendar.
+	// 5. Event 5: Thor adds a BRAND NEW private appointment "X Dentist" in Google Calendar.
+	// =========================================================================
+
+	// Event 2 moved in Apple
+	mockApple.Events["event-uid-2"].StartDateTime = baseTime.AddDate(0, 0, 2).Add(4 * time.Hour)
+	mockApple.Events["event-uid-2"].EndDateTime = mockApple.Events["event-uid-2"].StartDateTime.Add(1 * time.Hour)
+	mockApple.Events["event-uid-2"].LastModified = baseTime.Add(2 * time.Hour)
+
+	// Event 3 moved in Google
+	mockGoogle.Events["google-id-3"].StartDateTime = baseTime.AddDate(0, 0, 3).Add(6 * time.Hour)
+	mockGoogle.Events["google-id-3"].EndDateTime = mockGoogle.Events["google-id-3"].StartDateTime.Add(1 * time.Hour)
+	mockGoogle.Events["google-id-3"].LastModified = baseTime.Add(2 * time.Hour)
+
+	// Event 4 deleted in Apple
+	delete(mockApple.Events, "event-uid-4")
+
+	// Event 5 created in Google (Private)
+	ev5Start := baseTime.AddDate(0, 0, 7)
+	ev5 := &models.Event{
+		GoogleID:      "google-id-5",
+		Summary:       "X Dentist",
+		Description:   "Secret dental notes",
+		Location:      "Oslo Tannlege",
+		StartDateTime: ev5Start,
+		EndDateTime:   ev5Start.Add(1 * time.Hour),
 		TimeZone:      "Europe/Oslo",
 		Origin:        "google",
-		LastModified:  thursday10,
+		LastModified:  baseTime.Add(3 * time.Hour),
+	}
+	mockGoogle.Events["google-id-5"] = ev5
+
+	// Run Plan
+	plan, err := engine.Plan(ctx, start, end, loc)
+	if err != nil {
+		t.Fatalf("Plan error: %v", err)
 	}
 
-	aEv := &models.Event{
-		UID:           "calsync-google-dentist-1",
-		Summary:       "Tannlege Erik",
-		StartDateTime: thursday10,
-		EndDateTime:   thursday11,
-		TimeZone:      "Europe/Oslo",
+	actionTypes := make(map[ActionType]int)
+	for _, a := range plan.Actions {
+		actionTypes[a.Type]++
+	}
+
+	// Verify the 3-Way Merge decisions
+	if actionTypes[ActionSkip] != 1 {
+		t.Errorf("Expected 1 ActionSkip (Event 1 unchanged), got %d", actionTypes[ActionSkip])
+	}
+	if actionTypes[ActionUpdateInGoogle] != 1 {
+		t.Errorf("Expected 1 ActionUpdateInGoogle (Event 2 rescheduled by ex-wife), got %d", actionTypes[ActionUpdateInGoogle])
+	}
+	if actionTypes[ActionUpdateInApple] != 1 {
+		t.Errorf("Expected 1 ActionUpdateInApple (Event 3 moved by Thor), got %d", actionTypes[ActionUpdateInApple])
+	}
+	if actionTypes[ActionDeleteInGoogle] != 1 {
+		t.Errorf("Expected 1 ActionDeleteInGoogle (Event 4 deleted by ex-wife), got %d", actionTypes[ActionDeleteInGoogle])
+	}
+	if actionTypes[ActionCreateInApple] != 1 {
+		t.Errorf("Expected 1 ActionCreateInApple (Event 5 created by Thor), got %d", actionTypes[ActionCreateInApple])
+	}
+
+	// Execute Plan
+	if err := engine.Execute(ctx, plan, false); err != nil {
+		t.Fatalf("Execute error: %v", err)
+	}
+
+	// Verify side effects
+	// Event 4 must be deleted from Google
+	if _, exists := mockGoogle.Events["google-id-4"]; exists {
+		t.Errorf("Expected Event 4 to be deleted in Google")
+	}
+
+	// Event 5 must be in Apple, but masked to "Privat"
+	appleEv5 := mockApple.Events["calsync-google-id-5"]
+	if appleEv5 == nil {
+		t.Fatalf("Expected Event 5 to be created in Apple")
+	}
+	if appleEv5.Summary != "Privat" {
+		t.Errorf("Expected Event 5 summary in Apple to be 'Privat', got '%s'", appleEv5.Summary)
+	}
+	if appleEv5.Description != "" || appleEv5.Location != "" {
+		t.Errorf("Expected Event 5 notes/location in Apple to be wiped clean")
+	}
+
+	// Google Event 5 must still have unmasked "X Dentist"
+	if mockGoogle.Events["google-id-5"].Summary != "X Dentist" {
+		t.Errorf("Expected Google Event 5 title to remain 'X Dentist'")
+	}
+
+	// =========================================================================
+	// PROVE STEADY STATE / ZERO ECHO LOOPS:
+	// Run Plan a 2nd time immediately!
+	// Everything must now be in sync (0 creates, 0 updates, 0 deletes, all skip)
+	// =========================================================================
+	plan2, err := engine.Plan(ctx, start, end, loc)
+	if err != nil {
+		t.Fatalf("Plan 2 error: %v", err)
+	}
+
+	for _, a := range plan2.Actions {
+		if a.Type != ActionSkip {
+			t.Errorf("Expected all actions in Plan 2 to be ActionSkip, found %s on '%s'", a.Type, a.Event.Summary)
+		}
+	}
+}
+
+func TestAntiZombie_RecreationWithSameTitle(t *testing.T) {
+	tmpDir := t.TempDir()
+	dbPath := filepath.Join(tmpDir, "test_zombie.db")
+	store, err := storage.NewStore(dbPath)
+	if err != nil {
+		t.Fatalf("Failed to open test store: %v", err)
+	}
+	defer store.Close()
+
+	loc, _ := time.LoadLocation("Europe/Oslo")
+	start := time.Date(2026, 11, 1, 0, 0, 0, 0, loc)
+	end := start.AddDate(0, 0, 180)
+	ctx := context.Background()
+
+	mockApple := NewMockApple()
+	mockGoogle := NewMockGoogle()
+	engine := NewEngine(mockApple, mockGoogle, store, "/calendars/hjemme/", "primary")
+
+	// 1. Initial event "Fotballtrening" exists and gets deleted
+	oldUID := "apple-fotball-old"
+	oldGID := "google-fotball-old"
+
+	_ = store.SaveMapping(&storage.EventMapping{
+		AppleUID: oldUID,
+		GoogleID: oldGID,
+		Summary:  "Fotballtrening",
+		Status:   "active",
+	})
+
+	// Ex-wife deleted it from Apple
+	mockGoogle.Events[oldGID] = &models.Event{
+		GoogleID:      oldGID,
+		Summary:       "Fotballtrening",
+		StartDateTime: start.AddDate(0, 0, 5),
+		EndDateTime:   start.AddDate(0, 0, 5).Add(1 * time.Hour),
 		Origin:        "apple",
-		LastModified:  thursday10,
 	}
 
-	// Baseline snapshot in SQLite (representing initial successful sync)
-	mapping := &storage.EventMapping{
-		AppleUID:        aEv.UID,
-		GoogleID:        gEv.GoogleID,
-		Summary:         "Tannlege Erik",
-		BaseAppleHash:   aEv.ComputeHash(),
-		BaseGoogleHash:  gEv.ComputeHash(),
-		BaseTimeHash:    gEv.TimeHash(),
-		IsPrivateMasked: false,
-		Status:          "active",
-	}
-	if err := store.SaveMapping(mapping); err != nil {
-		t.Fatalf("Failed to save mapping: %v", err)
+	plan1, _ := engine.Plan(ctx, start, end, loc)
+	_ = engine.Execute(ctx, plan1, false)
+
+	// Tombstone should now exist
+	tomb, err := store.GetTombstoneByAppleUID(oldUID)
+	if err != nil || tomb == nil {
+		t.Fatalf("Expected tombstone for oldUID, got %v", tomb)
 	}
 
-	// Step 2: Ex-wife moves the appointment in Apple Calendar on iPhone to Friday 14:00!
-	friday14, _ := time.ParseInLocation("2006-01-02 15:04", "2026-11-06 14:00", loc)
-	friday15, _ := time.ParseInLocation("2006-01-02 15:04", "2026-11-06 15:00", loc)
-
-	aEvRescheduled := aEv.Clone()
-	aEvRescheduled.StartDateTime = friday14
-	aEvRescheduled.EndDateTime = friday15
-	aEvRescheduled.LastModified = time.Now().UTC() // Modified recently by ex-wife
-
-	// Google event is still at Thursday 10:00 (unchanged)
-	// Build mock engine with store
-	engine := &Engine{
-		Store: store,
+	// 2. Later, a BRAND NEW event with the same title "Fotballtrening" is created in Apple
+	newUID := "apple-fotball-new"
+	mockApple.Events[newUID] = &models.Event{
+		UID:           newUID,
+		Summary:       "Fotballtrening",
+		StartDateTime: start.AddDate(0, 0, 10),
+		EndDateTime:   start.AddDate(0, 0, 10).Add(1 * time.Hour),
+		Origin:        "apple",
 	}
 
-	// Plan diff
-	activeMappings, _ := store.GetAllActiveMappings()
-	if len(activeMappings) != 1 {
-		t.Fatalf("Expected 1 active mapping, got %d", len(activeMappings))
+	plan2, err := engine.Plan(ctx, start, end, loc)
+	if err != nil {
+		t.Fatalf("Plan 2 error: %v", err)
 	}
 
-	m := activeMappings[0]
-	currAppleHash := aEvRescheduled.ComputeHash()
-	currGoogleHash := gEv.ComputeHash()
-
-	appleChanged := (currAppleHash != m.BaseAppleHash)
-	googleChanged := (currGoogleHash != m.BaseGoogleHash)
-
-	if !appleChanged {
-		t.Errorf("Expected engine to detect Apple change by ex-wife!")
-	}
-	if googleChanged {
-		t.Errorf("Expected Google to be unchanged!")
-	}
-
-	// Verify that the plan action would be ActionUpdateInGoogle!
-	var plannedAction *SyncAction
-	if appleChanged && !googleChanged {
-		workingEv := gEv.Clone()
-		workingEv.StartDateTime = aEvRescheduled.StartDateTime
-		workingEv.EndDateTime = aEvRescheduled.EndDateTime
-		plannedAction = &SyncAction{
-			Type:           ActionUpdateInGoogle,
-			Direction:      "apple_to_google",
-			Event:          workingEv,
-			Mapping:        m,
-			TargetID:       m.GoogleID,
-			Reason:         "Modified in Apple Hjemme (ex-wife/family) -> updating Google Calendar",
-			BaseAppleHash:  currAppleHash,
-			BaseGoogleHash: workingEv.ComputeHash(),
-			BaseTimeHash:   aEvRescheduled.TimeHash(),
+	foundCreate := false
+	for _, a := range plan2.Actions {
+		if a.Type == ActionCreateInGoogle && a.Event.UID == newUID {
+			foundCreate = true
 		}
 	}
 
-	if plannedAction == nil || plannedAction.Type != ActionUpdateInGoogle {
-		t.Fatalf("Expected ActionUpdateInGoogle, got %v", plannedAction)
+	if !foundCreate {
+		t.Errorf("Expected brand new event with same title to be created in Google without zombie conflict")
 	}
-
-	if plannedAction.Event.StartDateTime != friday14 {
-		t.Errorf("Expected updated Google event start to be Friday 14:00, got %s", plannedAction.Event.StartDateTime)
-	}
-
-	_ = context.Background()
-	_ = start
-	_ = end
-	_ = engine
 }
 
-func TestPrivateMaskingProtection(t *testing.T) {
+func TestConcurrentConflict_LastWriteWins(t *testing.T) {
+	tmpDir := t.TempDir()
+	dbPath := filepath.Join(tmpDir, "test_conflict.db")
+	store, err := storage.NewStore(dbPath)
+	if err != nil {
+		t.Fatalf("Failed to open test store: %v", err)
+	}
+	defer store.Close()
+
 	loc, _ := time.LoadLocation("Europe/Oslo")
-	thursday10, _ := time.ParseInLocation("2006-01-02 15:04", "2026-11-05 10:00", loc)
-	thursday11, _ := time.ParseInLocation("2006-01-02 15:04", "2026-11-05 11:00", loc)
+	start := time.Date(2026, 11, 1, 0, 0, 0, 0, loc)
+	end := start.AddDate(0, 0, 180)
+	ctx := context.Background()
 
-	// Google has private event
-	gEv := &models.Event{
-		GoogleID:      "google-priv-1",
-		UID:           "calsync-google-priv-1",
-		Summary:       "X Legesjekk",
-		Description:   "Confidential medical notes",
-		Location:      "Oslo Legevakt",
-		StartDateTime: thursday10,
-		EndDateTime:   thursday11,
+	mockApple := NewMockApple()
+	mockGoogle := NewMockGoogle()
+	engine := NewEngine(mockApple, mockGoogle, store, "/calendars/hjemme/", "primary")
+
+	baseTime := time.Date(2026, 11, 10, 12, 0, 0, 0, loc)
+	uid := "conflict-uid"
+	gid := "conflict-gid"
+
+	_ = store.SaveMapping(&storage.EventMapping{
+		AppleUID:       uid,
+		GoogleID:       gid,
+		Summary:        "Parent meeting",
+		BaseAppleHash:  "old-apple-hash",
+		BaseGoogleHash: "old-google-hash",
+		Status:         "active",
+	})
+
+	// Apple moved it at 10:00 UTC
+	appleEditTime := time.Date(2026, 11, 3, 10, 0, 0, 0, time.UTC)
+	mockApple.Events[uid] = &models.Event{
+		UID:           uid,
+		Summary:       "Parent meeting (Apple Version)",
+		StartDateTime: baseTime.Add(1 * time.Hour),
+		EndDateTime:   baseTime.Add(2 * time.Hour),
+		LastModified:  appleEditTime,
+		Origin:        "apple",
 	}
 
-	// Apple side has masked version
-	friday14, _ := time.ParseInLocation("2006-01-02 15:04", "2026-11-06 14:00", loc)
-	friday15, _ := time.ParseInLocation("2006-01-02 15:04", "2026-11-06 15:00", loc)
+	// Google moved it at 10:30 UTC (Google is newer!)
+	googleEditTime := time.Date(2026, 11, 3, 10, 30, 0, 0, time.UTC)
+	mockGoogle.Events[gid] = &models.Event{
+		GoogleID:      gid,
+		Summary:       "Parent meeting (Google Version)",
+		StartDateTime: baseTime.Add(3 * time.Hour),
+		EndDateTime:   baseTime.Add(4 * time.Hour),
+		LastModified:  googleEditTime,
+		Origin:        "google",
+	}
+
+	plan, err := engine.Plan(ctx, start, end, loc)
+	if err != nil {
+		t.Fatalf("Plan error: %v", err)
+	}
+
+	// Google is newer -> Google should win, updating Apple
+	var chosenAction *SyncAction
+	for _, a := range plan.Actions {
+		if a.Mapping != nil && a.Mapping.AppleUID == uid {
+			chosenAction = a
+		}
+	}
+
+	if chosenAction == nil || chosenAction.Type != ActionUpdateInApple {
+		t.Fatalf("Expected ActionUpdateInApple (Google LWW), got %v", chosenAction)
+	}
+}
+
+func TestKidCustodyImmunity(t *testing.T) {
+	tmpDir := t.TempDir()
+	dbPath := filepath.Join(tmpDir, "test_custody.db")
+	store, err := storage.NewStore(dbPath)
+	if err != nil {
+		t.Fatalf("Failed to open test store: %v", err)
+	}
+	defer store.Close()
+
+	loc, _ := time.LoadLocation("Europe/Oslo")
+	start := time.Date(2026, 11, 1, 0, 0, 0, 0, loc)
+	end := start.AddDate(0, 0, 180)
+	ctx := context.Background()
+
+	mockApple := NewMockApple()
+	mockGoogle := NewMockGoogle()
+	engine := NewEngine(mockApple, mockGoogle, store, "/calendars/hjemme/", "primary")
+
+	// Custody event
+	uid := "custody-tk-uid"
+	gid := "custody-tk-gid"
+	_ = store.SaveMapping(&storage.EventMapping{
+		AppleUID:    uid,
+		GoogleID:    gid,
+		Summary:     "Guttene til TK",
+		IsImmutable: true,
+		Status:      "active",
+	})
+
+	// Suppose Google deleted it
+	mockApple.Events[uid] = &models.Event{
+		UID:       uid,
+		Summary:   "Guttene til TK",
+		IsAllDay:  true,
+		StartDate: "2026-11-02",
+		EndDate:   "2026-11-10",
+		Origin:    "apple",
+	}
+
+	plan, err := engine.Plan(ctx, start, end, loc)
+	if err != nil {
+		t.Fatalf("Plan error: %v", err)
+	}
+
+	// Engine must NOT delete custody from Apple
+	for _, a := range plan.Actions {
+		if a.Type == ActionDeleteInApple && a.Event.UID == uid {
+			t.Errorf("CRITICAL VIOLATION: Engine attempted to delete immutable custody schedule in Apple!")
+		}
+	}
+}
+
+func TestEventMoved_AppleToGoogle(t *testing.T) {
+	tmpDir := t.TempDir()
+	store, _ := storage.NewStore(filepath.Join(tmpDir, "test.db"))
+	defer store.Close()
+
+	loc, _ := time.LoadLocation("Europe/Oslo")
+	start := time.Date(2026, 11, 1, 0, 0, 0, 0, loc)
+	end := start.AddDate(0, 0, 180)
+	ctx := context.Background()
+
+	mockApple := NewMockApple()
+	mockGoogle := NewMockGoogle()
+	engine := NewEngine(mockApple, mockGoogle, store, "/calendars/hjemme/", "primary")
+
+	uid := "uid-dentist"
+	gid := "gid-dentist"
+	t1 := time.Date(2026, 11, 10, 10, 0, 0, 0, loc)
+	t2 := t1.Add(1 * time.Hour)
+
 	aEv := &models.Event{
-		UID:           "calsync-google-priv-1",
+		UID:           uid,
+		AppleHref:     "/calendars/hjemme/" + uid + ".ics",
+		Summary:       "Dentist Appointment",
+		StartDateTime: t1,
+		EndDateTime:   t2,
+		Origin:        "apple",
+		LastModified:  t1,
+	}
+	gEv := &models.Event{
+		GoogleID:      gid,
+		UID:           uid,
+		Summary:       "Dentist Appointment",
+		StartDateTime: t1,
+		EndDateTime:   t2,
+		Origin:        "apple",
+		LastModified:  t1,
+	}
+
+	mockApple.Events[uid] = aEv
+	mockGoogle.Events[gid] = gEv
+
+	_ = store.SaveMapping(&storage.EventMapping{
+		AppleUID:       uid,
+		AppleHref:      aEv.AppleHref,
+		GoogleID:       gid,
+		Summary:        "Dentist Appointment",
+		BaseAppleHash:  aEv.ComputeHash(),
+		BaseGoogleHash: gEv.ComputeHash(),
+		BaseTimeHash:   gEv.TimeHash(),
+		Status:         "active",
+	})
+
+	// Ex-wife moves appointment to 14:00 on Apple
+	tMoved := time.Date(2026, 11, 10, 14, 0, 0, 0, loc)
+	mockApple.Events[uid].StartDateTime = tMoved
+	mockApple.Events[uid].EndDateTime = tMoved.Add(1 * time.Hour)
+	mockApple.Events[uid].LastModified = t1.Add(2 * time.Hour)
+
+	// Plan 1: Should detect move in Apple -> update Google
+	plan1, err := engine.Plan(ctx, start, end, loc)
+	if err != nil {
+		t.Fatalf("Plan error: %v", err)
+	}
+
+	if len(plan1.Actions) != 1 || plan1.Actions[0].Type != ActionUpdateInGoogle {
+		t.Fatalf("Expected 1 ActionUpdateInGoogle, got %+v", plan1.Actions)
+	}
+
+	// Execute Plan 1
+	if err := engine.Execute(ctx, plan1, false); err != nil {
+		t.Fatalf("Execute error: %v", err)
+	}
+
+	// Verify Google has new time
+	if !mockGoogle.Events[gid].StartDateTime.Equal(tMoved) {
+		t.Errorf("Expected Google event start time to be %v, got %v", tMoved, mockGoogle.Events[gid].StartDateTime)
+	}
+
+	// Plan 2: Immediate steady-state check
+	plan2, err := engine.Plan(ctx, start, end, loc)
+	if err != nil {
+		t.Fatalf("Plan 2 error: %v", err)
+	}
+	if len(plan2.Actions) != 1 || plan2.Actions[0].Type != ActionSkip {
+		t.Fatalf("Expected 1 ActionSkip on steady state, got %+v", plan2.Actions)
+	}
+}
+
+func TestEventMoved_GoogleToApple(t *testing.T) {
+	tmpDir := t.TempDir()
+	store, _ := storage.NewStore(filepath.Join(tmpDir, "test.db"))
+	defer store.Close()
+
+	loc, _ := time.LoadLocation("Europe/Oslo")
+	start := time.Date(2026, 11, 1, 0, 0, 0, 0, loc)
+	end := start.AddDate(0, 0, 180)
+	ctx := context.Background()
+
+	mockApple := NewMockApple()
+	mockGoogle := NewMockGoogle()
+	engine := NewEngine(mockApple, mockGoogle, store, "/calendars/hjemme/", "primary")
+
+	uid := "uid-training"
+	gid := "gid-training"
+	t1 := time.Date(2026, 11, 12, 18, 0, 0, 0, loc)
+	t2 := t1.Add(1 * time.Hour)
+
+	aEv := &models.Event{
+		UID:           uid,
+		AppleHref:     "/calendars/hjemme/" + uid + ".ics",
+		Summary:       "CrossFit / PT",
+		StartDateTime: t1,
+		EndDateTime:   t2,
+		Origin:        "google",
+		LastModified:  t1,
+	}
+	gEv := &models.Event{
+		GoogleID:      gid,
+		UID:           uid,
+		Summary:       "CrossFit / PT",
+		StartDateTime: t1,
+		EndDateTime:   t2,
+		Origin:        "google",
+		LastModified:  t1,
+	}
+
+	mockApple.Events[uid] = aEv
+	mockGoogle.Events[gid] = gEv
+
+	_ = store.SaveMapping(&storage.EventMapping{
+		AppleUID:       uid,
+		AppleHref:      aEv.AppleHref,
+		GoogleID:       gid,
+		Summary:        "CrossFit / PT",
+		BaseAppleHash:  aEv.ComputeHash(),
+		BaseGoogleHash: gEv.ComputeHash(),
+		BaseTimeHash:   gEv.TimeHash(),
+		Status:         "active",
+	})
+
+	// Thor moves training on Google Calendar from 18:00 to 19:30
+	tMoved := time.Date(2026, 11, 12, 19, 30, 0, 0, loc)
+	mockGoogle.Events[gid].StartDateTime = tMoved
+	mockGoogle.Events[gid].EndDateTime = tMoved.Add(1 * time.Hour)
+	mockGoogle.Events[gid].LastModified = t1.Add(3 * time.Hour)
+
+	// Plan 1: Should detect move in Google -> update Apple
+	plan1, err := engine.Plan(ctx, start, end, loc)
+	if err != nil {
+		t.Fatalf("Plan error: %v", err)
+	}
+
+	if len(plan1.Actions) != 1 || plan1.Actions[0].Type != ActionUpdateInApple {
+		t.Fatalf("Expected 1 ActionUpdateInApple, got %+v", plan1.Actions)
+	}
+
+	if err := engine.Execute(ctx, plan1, false); err != nil {
+		t.Fatalf("Execute error: %v", err)
+	}
+
+	// Verify Apple has new time
+	if !mockApple.Events[uid].StartDateTime.Equal(tMoved) {
+		t.Errorf("Expected Apple event start time to be %v, got %v", tMoved, mockApple.Events[uid].StartDateTime)
+	}
+
+	// Steady-state check
+	plan2, _ := engine.Plan(ctx, start, end, loc)
+	if len(plan2.Actions) != 1 || plan2.Actions[0].Type != ActionSkip {
+		t.Fatalf("Expected 1 ActionSkip on steady state, got %+v", plan2.Actions)
+	}
+}
+
+func TestEventDeleted_AppleToGoogle_WithTombstone(t *testing.T) {
+	tmpDir := t.TempDir()
+	store, _ := storage.NewStore(filepath.Join(tmpDir, "test.db"))
+	defer store.Close()
+
+	loc, _ := time.LoadLocation("Europe/Oslo")
+	start := time.Date(2026, 11, 1, 0, 0, 0, 0, loc)
+	end := start.AddDate(0, 0, 180)
+	ctx := context.Background()
+
+	mockApple := NewMockApple()
+	mockGoogle := NewMockGoogle()
+	engine := NewEngine(mockApple, mockGoogle, store, "/calendars/hjemme/", "primary")
+
+	uid := "uid-dinner"
+	gid := "gid-dinner"
+	t1 := time.Date(2026, 11, 15, 19, 0, 0, 0, loc)
+
+	_ = store.SaveMapping(&storage.EventMapping{
+		AppleUID:       uid,
+		GoogleID:       gid,
+		Summary:        "Family Dinner",
+		BaseAppleHash:  "apple-hash",
+		BaseGoogleHash: "google-hash",
+		Status:         "active",
+	})
+
+	// Only exists in Google; deleted in Apple!
+	mockGoogle.Events[gid] = &models.Event{
+		GoogleID:      gid,
+		UID:           uid,
+		Summary:       "Family Dinner",
+		StartDateTime: t1,
+		EndDateTime:   t1.Add(2 * time.Hour),
+		Origin:        "apple",
+	}
+
+	plan1, err := engine.Plan(ctx, start, end, loc)
+	if err != nil {
+		t.Fatalf("Plan error: %v", err)
+	}
+
+	if len(plan1.Actions) != 1 || plan1.Actions[0].Type != ActionDeleteInGoogle {
+		t.Fatalf("Expected 1 ActionDeleteInGoogle, got %+v", plan1.Actions)
+	}
+
+	if err := engine.Execute(ctx, plan1, false); err != nil {
+		t.Fatalf("Execute error: %v", err)
+	}
+
+	// Verify Google event is gone
+	if _, exists := mockGoogle.Events[gid]; exists {
+		t.Errorf("Expected Google event %s to be deleted", gid)
+	}
+
+	// Verify tombstone is saved in DB
+	tomb, err := store.GetTombstoneByAppleUID(uid)
+	if err != nil || tomb == nil {
+		t.Fatalf("Expected tombstone for %s, got %v", uid, tomb)
+	}
+
+	// Steady-state check: Plan 2 should produce NO actions
+	plan2, _ := engine.Plan(ctx, start, end, loc)
+	if len(plan2.Actions) != 0 {
+		t.Fatalf("Expected 0 actions after tombstone, got %d actions", len(plan2.Actions))
+	}
+}
+
+func TestDeleteAndRecreateBeforeSync(t *testing.T) {
+	// Scenario: Event A is deleted, and a NEW Event B is created in that same slot BEFORE sync runs
+	tmpDir := t.TempDir()
+	store, _ := storage.NewStore(filepath.Join(tmpDir, "test.db"))
+	defer store.Close()
+
+	loc, _ := time.LoadLocation("Europe/Oslo")
+	start := time.Date(2026, 11, 1, 0, 0, 0, 0, loc)
+	end := start.AddDate(0, 0, 180)
+	ctx := context.Background()
+
+	mockApple := NewMockApple()
+	mockGoogle := NewMockGoogle()
+	engine := NewEngine(mockApple, mockGoogle, store, "/calendars/hjemme/", "primary")
+
+	timeSlot := time.Date(2026, 11, 20, 10, 0, 0, 0, loc)
+
+	// Previously synced Event 1
+	oldUID := "uid-gym-old"
+	oldGID := "gid-gym-old"
+	_ = store.SaveMapping(&storage.EventMapping{
+		AppleUID:       oldUID,
+		GoogleID:       oldGID,
+		Summary:        "Morning Gym",
+		BaseAppleHash:  "old-hash",
+		BaseGoogleHash: "old-hash",
+		Status:         "active",
+	})
+	mockGoogle.Events[oldGID] = &models.Event{
+		GoogleID:      oldGID,
+		UID:           oldUID,
+		Summary:       "Morning Gym",
+		StartDateTime: timeSlot,
+		EndDateTime:   timeSlot.Add(1 * time.Hour),
+		Origin:        "apple",
+	}
+
+	// Ex-wife deleted oldUID and created newUID with a new coach in the EXACT same time slot before sync!
+	newUID := "uid-gym-new"
+	mockApple.Events[newUID] = &models.Event{
+		UID:           newUID,
+		Summary:       "Morning Gym (Coach Alex)",
+		StartDateTime: timeSlot,
+		EndDateTime:   timeSlot.Add(1 * time.Hour),
+		Origin:        "apple",
+	}
+
+	plan1, err := engine.Plan(ctx, start, end, loc)
+	if err != nil {
+		t.Fatalf("Plan error: %v", err)
+	}
+
+	// Plan should contain TWO distinct actions:
+	// 1. Delete oldGID from Google
+	// 2. Create newUID in Google
+	var hasDelete, hasCreate bool
+	for _, a := range plan1.Actions {
+		if a.Type == ActionDeleteInGoogle && a.TargetID == oldGID {
+			hasDelete = true
+		}
+		if a.Type == ActionCreateInGoogle && a.Event.UID == newUID {
+			hasCreate = true
+		}
+	}
+
+	if !hasDelete || !hasCreate {
+		t.Fatalf("Expected both ActionDeleteInGoogle(old) and ActionCreateInGoogle(new), got %+v", plan1.Actions)
+	}
+
+	// Execute Plan
+	if err := engine.Execute(ctx, plan1, false); err != nil {
+		t.Fatalf("Execute error: %v", err)
+	}
+
+	// Verify Google has deleted old and created new
+	if _, exists := mockGoogle.Events[oldGID]; exists {
+		t.Errorf("Old event should be deleted from Google")
+	}
+
+	var foundNewInGoogle bool
+	for _, ev := range mockGoogle.Events {
+		if ev.Summary == "Morning Gym (Coach Alex)" {
+			foundNewInGoogle = true
+			break
+		}
+	}
+	if !foundNewInGoogle {
+		t.Errorf("New event should be created in Google")
+	}
+
+	// Plan 2: Steady state
+	plan2, _ := engine.Plan(ctx, start, end, loc)
+	for _, a := range plan2.Actions {
+		if a.Type != ActionSkip {
+			t.Errorf("Expected ActionSkip in steady state, got %v", a.Type)
+		}
+	}
+}
+
+func TestRapidEditsBeforeSync_Collapsed(t *testing.T) {
+	// Scenario: Event is modified multiple times offline before sync runs
+	tmpDir := t.TempDir()
+	store, _ := storage.NewStore(filepath.Join(tmpDir, "test.db"))
+	defer store.Close()
+
+	loc, _ := time.LoadLocation("Europe/Oslo")
+	start := time.Date(2026, 11, 1, 0, 0, 0, 0, loc)
+	end := start.AddDate(0, 0, 180)
+	ctx := context.Background()
+
+	mockApple := NewMockApple()
+	mockGoogle := NewMockGoogle()
+	engine := NewEngine(mockApple, mockGoogle, store, "/calendars/hjemme/", "primary")
+
+	uid := "uid-offline-series"
+	gid := "gid-offline-series"
+	t1 := time.Date(2026, 11, 22, 9, 0, 0, 0, loc)
+
+	aEv := &models.Event{
+		UID:           uid,
+		Summary:       "Original Title",
+		StartDateTime: t1,
+		EndDateTime:   t1.Add(1 * time.Hour),
+		Origin:        "apple",
+		LastModified:  t1,
+	}
+	gEv := &models.Event{
+		GoogleID:      gid,
+		UID:           uid,
+		Summary:       "Original Title",
+		StartDateTime: t1,
+		EndDateTime:   t1.Add(1 * time.Hour),
+		Origin:        "apple",
+		LastModified:  t1,
+	}
+
+	mockApple.Events[uid] = aEv
+	mockGoogle.Events[gid] = gEv
+
+	_ = store.SaveMapping(&storage.EventMapping{
+		AppleUID:       uid,
+		GoogleID:       gid,
+		Summary:        "Original Title",
+		BaseAppleHash:  aEv.ComputeHash(),
+		BaseGoogleHash: gEv.ComputeHash(),
+		BaseTimeHash:   gEv.TimeHash(),
+		Status:         "active",
+	})
+
+	// User offline on Android edits 3 times:
+	// 9:00 -> 11:00 -> 14:00, and renames to "Final Strategic Meeting"
+	tFinal := time.Date(2026, 11, 22, 14, 0, 0, 0, loc)
+	mockGoogle.Events[gid].StartDateTime = tFinal
+	mockGoogle.Events[gid].EndDateTime = tFinal.Add(2 * time.Hour)
+	mockGoogle.Events[gid].Summary = "Final Strategic Meeting"
+	mockGoogle.Events[gid].LastModified = t1.Add(5 * time.Hour)
+
+	// Sync runs: all intermediate edits collapse into ONE action with final state
+	plan, err := engine.Plan(ctx, start, end, loc)
+	if err != nil {
+		t.Fatalf("Plan error: %v", err)
+	}
+
+	if len(plan.Actions) != 1 || plan.Actions[0].Type != ActionUpdateInApple {
+		t.Fatalf("Expected exactly 1 ActionUpdateInApple, got %+v", plan.Actions)
+	}
+
+	if plan.Actions[0].Event.Summary != "Final Strategic Meeting" {
+		t.Errorf("Expected summary to be 'Final Strategic Meeting', got %s", plan.Actions[0].Event.Summary)
+	}
+
+	_ = engine.Execute(ctx, plan, false)
+
+	// Steady state
+	plan2, _ := engine.Plan(ctx, start, end, loc)
+	if len(plan2.Actions) != 1 || plan2.Actions[0].Type != ActionSkip {
+		t.Fatalf("Expected ActionSkip in steady state, got %+v", plan2.Actions)
+	}
+}
+
+func TestPrivateMasked_AppleRescheduled_PreservesGoogleTitle(t *testing.T) {
+	// Scenario: Private event "X Therapy" on Google masked to "Privat" on Apple.
+	// Ex-wife moves it in Apple; Google must get new time while KEEPING "X Therapy"!
+	tmpDir := t.TempDir()
+	store, _ := storage.NewStore(filepath.Join(tmpDir, "test.db"))
+	defer store.Close()
+
+	loc, _ := time.LoadLocation("Europe/Oslo")
+	start := time.Date(2026, 11, 1, 0, 0, 0, 0, loc)
+	end := start.AddDate(0, 0, 180)
+	ctx := context.Background()
+
+	mockApple := NewMockApple()
+	mockGoogle := NewMockGoogle()
+	engine := NewEngine(mockApple, mockGoogle, store, "/calendars/hjemme/", "primary")
+
+	uid := "uid-priv-1"
+	gid := "gid-priv-1"
+	t1 := time.Date(2026, 11, 25, 12, 0, 0, 0, loc)
+
+	aEv := &models.Event{
+		UID:           uid,
 		Summary:       "Privat",
-		Description:   "",
-		Location:      "",
-		StartDateTime: friday14,
-		EndDateTime:   friday15,
+		StartDateTime: t1,
+		EndDateTime:   t1.Add(1 * time.Hour),
+		Origin:        "google",
+		LastModified:  t1,
+	}
+	gEv := &models.Event{
+		GoogleID:      gid,
+		UID:           uid,
+		Summary:       "X Therapy Session",
+		Description:   "Confidential therapy notes",
+		Location:      "Clinic 4",
+		StartDateTime: t1,
+		EndDateTime:   t1.Add(1 * time.Hour),
+		Origin:        "google",
+		LastModified:  t1,
 	}
 
-	mapping := &storage.EventMapping{
-		AppleUID:        aEv.UID,
-		GoogleID:        gEv.GoogleID,
-		Summary:         "Privat",
+	mockApple.Events[uid] = aEv
+	mockGoogle.Events[gid] = gEv
+
+	_ = store.SaveMapping(&storage.EventMapping{
+		AppleUID:        uid,
+		GoogleID:        gid,
+		Summary:         "X Therapy Session",
 		IsPrivateMasked: true,
+		BaseAppleHash:   aEv.ComputeHash(),
+		BaseGoogleHash:  gEv.ComputeHash(),
+		BaseTimeHash:    gEv.TimeHash(),
+		Status:          "active",
+	})
+
+	// Ex-wife reschedules in Apple to 16:00
+	tMoved := time.Date(2026, 11, 25, 16, 0, 0, 0, loc)
+	mockApple.Events[uid].StartDateTime = tMoved
+	mockApple.Events[uid].EndDateTime = tMoved.Add(1 * time.Hour)
+	mockApple.Events[uid].LastModified = t1.Add(2 * time.Hour)
+
+	plan, err := engine.Plan(ctx, start, end, loc)
+	if err != nil {
+		t.Fatalf("Plan error: %v", err)
 	}
 
-	// Simulate Apple update propagation to Google
-	workingEv := gEv.Clone()
-	if mapping.IsPrivateMasked {
-		// Time updated, but title & description preserved
-		workingEv.StartDateTime = aEv.StartDateTime
-		workingEv.EndDateTime = aEv.EndDateTime
+	if len(plan.Actions) != 1 || plan.Actions[0].Type != ActionUpdateInGoogle {
+		t.Fatalf("Expected 1 ActionUpdateInGoogle, got %+v", plan.Actions)
 	}
 
-	if workingEv.Summary != "X Legesjekk" {
-		t.Errorf("Expected Google private summary 'X Legesjekk' to be preserved, got '%s'", workingEv.Summary)
+	// Verify action preserves Google's unmasked title!
+	if plan.Actions[0].Event.Summary != "X Therapy Session" {
+		t.Errorf("Expected Google summary to remain 'X Therapy Session', got '%s'", plan.Actions[0].Event.Summary)
 	}
-	if workingEv.Description != "Confidential medical notes" {
-		t.Errorf("Expected Google notes to be preserved, got '%s'", workingEv.Description)
+
+	_ = engine.Execute(ctx, plan, false)
+
+	// Google event should have new time AND original summary
+	finalG := mockGoogle.Events[gid]
+	if !finalG.StartDateTime.Equal(tMoved) {
+		t.Errorf("Expected Google start time %v, got %v", tMoved, finalG.StartDateTime)
 	}
-	if workingEv.StartDateTime != friday14 {
-		t.Errorf("Expected time to be updated to Friday 14:00")
+	if finalG.Summary != "X Therapy Session" {
+		t.Errorf("Expected Google summary 'X Therapy Session', got '%s'", finalG.Summary)
+	}
+
+	// Steady state check
+	plan2, _ := engine.Plan(ctx, start, end, loc)
+	if len(plan2.Actions) != 1 || plan2.Actions[0].Type != ActionSkip {
+		t.Fatalf("Expected ActionSkip in steady state, got %+v", plan2.Actions)
 	}
 }

@@ -67,7 +67,11 @@ func (e *Event) ComputeHash() string {
 	sb.WriteString("|")
 	sb.WriteString(strings.TrimSpace(e.Location))
 	sb.WriteString("|")
-	sb.WriteString(e.Transparency)
+	transp := strings.ToLower(e.Transparency)
+	if transp == "" {
+		transp = "opaque"
+	}
+	sb.WriteString(transp)
 	sb.WriteString("|")
 	sb.WriteString(e.TimeHash())
 
