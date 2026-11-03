@@ -49,7 +49,8 @@ func main() {
 
 	dryRunFlag := flag.Bool("dry-run", true, "Perform dry-run without writing changes (default: true)")
 	syncFlag := flag.Bool("sync", false, "Actually apply synchronization changes (overrides dry-run)")
-	daysFlag := flag.Int("days", 14, "Sync window ahead in days")
+	startDateFlag := flag.String("start-date", "2026-11-01", "Start date for sync window (YYYY-MM-DD)")
+	daysFlag := flag.Int("days", 180, "Sync window ahead in days (default: 180)")
 	dbFlag := flag.String("db", "calsync.db", "Path to SQLite database file")
 	appleCalFlag := flag.String("apple-cal", "Hjemme", "Target Apple iCloud calendar name")
 	googleCalFlag := flag.String("google-cal", "primary", "Target Google calendar ID")
@@ -57,7 +58,7 @@ func main() {
 	tokenFileFlag := flag.String("token", "token.json", "Google OAuth token.json path")
 	daemonFlag := flag.Bool("daemon", false, "Run continuously as a background service")
 	intervalFlag := flag.Duration("interval", 30*time.Minute, "Sync interval when running in daemon mode")
-	verboseFlag := flag.Bool("v", false, "Verbose output")
+	verboseFlag := flag.Bool("v", false, "Verbose output (show skipped events)")
 	flag.Parse()
 
 	isDryRun := *dryRunFlag
@@ -85,6 +86,11 @@ func main() {
 	}
 	if _, err := os.Stat(*tokenFileFlag); err != nil {
 		log.Fatalf("Error: Google token file %s not found. Please run googletest first.", *tokenFileFlag)
+	}
+
+	loc, err := time.LoadLocation("Europe/Oslo")
+	if err != nil {
+		loc = time.Local
 	}
 
 	// Initialize SQLite Store
@@ -131,20 +137,23 @@ func main() {
 	engine := syncpkg.NewEngine(appleClient, googleClient, store, appleCal.Href, *googleCalFlag)
 
 	runSync := func() {
-		now := time.Now().UTC()
-		start := now.AddDate(0, 0, -1) // include 1 day in the past for edge overlaps
-		end := now.AddDate(0, 0, *daysFlag)
+		start, err := time.ParseInLocation("2006-01-02", *startDateFlag, loc)
+		if err != nil {
+			log.Fatalf("Invalid start date '%s': %v", *startDateFlag, err)
+		}
+		end := start.AddDate(0, 0, *daysFlag)
 
-		fmt.Printf("\n--- Planning sync for next %d days (%s to %s) ---\n",
-			*daysFlag, start.Format("2006-01-02"), end.Format("2006-01-02"))
+		fmt.Printf("\n--- Planning sync: From %s forward %d days (%s to %s) ---\n",
+			*startDateFlag, *daysFlag, start.Format("2006-01-02"), end.Format("2006-01-02"))
+		fmt.Println("Policy: Birthdays excluded. Historical events prior to November 2026 excluded.")
 
-		plan, err := engine.Plan(ctx, start, end)
+		plan, err := engine.Plan(ctx, start, end, loc)
 		if err != nil {
 			log.Printf("Sync planning error: %v", err)
 			return
 		}
 
-		fmt.Printf("Found %d Apple event(s) and %d Google event(s).\n\n",
+		fmt.Printf("Scanned %d Apple event(s) and %d Google event(s).\n\n",
 			plan.AppleEventCount, plan.GoogleEventCount)
 
 		creates := 0

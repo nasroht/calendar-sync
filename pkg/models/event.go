@@ -28,6 +28,16 @@ type Event struct {
 	IsImmutable   bool // If true, must NEVER be modified/deleted in source (kid custody)
 }
 
+// Clone creates a shallow copy with a duplicated recurrence slice
+func (e *Event) Clone() *Event {
+	c := *e
+	if len(e.Recurrence) > 0 {
+		c.Recurrence = make([]string, len(e.Recurrence))
+		copy(c.Recurrence, e.Recurrence)
+	}
+	return &c
+}
+
 // ComputeHash generates a deterministic SHA-256 hash representing the event contents
 func (e *Event) ComputeHash() string {
 	var sb strings.Builder

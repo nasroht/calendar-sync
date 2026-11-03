@@ -61,7 +61,7 @@ func NewEngine(apple *caldav.Client, google *googlecal.Client, store *storage.St
 }
 
 // Plan computes all sync actions without performing any side-effects
-func (e *Engine) Plan(ctx context.Context, start, end time.Time) (*SyncPlan, error) {
+func (e *Engine) Plan(ctx context.Context, start, end time.Time, loc *time.Location) (*SyncPlan, error) {
 	plan := &SyncPlan{
 		StartTime: start,
 		EndTime:   end,
@@ -73,12 +73,6 @@ func (e *Engine) Plan(ctx context.Context, start, end time.Time) (*SyncPlan, err
 		return nil, fmt.Errorf("failed to fetch apple events: %w", err)
 	}
 	plan.AppleEventCount = len(appleEvents)
-
-	// Index Apple events by UID
-	appleMap := make(map[string]*models.Event)
-	for _, ev := range appleEvents {
-		appleMap[ev.UID] = ev
-	}
 
 	// 2. Fetch Google Calendar events
 	googleEvents, err := e.GoogleClient.ListEvents(e.GoogleCalendarID, start, end)
@@ -99,37 +93,36 @@ func (e *Engine) Plan(ctx context.Context, start, end time.Time) (*SyncPlan, err
 
 	// 3. Process Apple -> Google
 	for _, aEv := range appleEvents {
-		shouldSync, targetTransparency, isImmutable := rules.ShouldSyncAppleToGoogle(aEv)
-		aEv.Transparency = targetTransparency
-		aEv.IsImmutable = isImmutable
-
+		workingEv := aEv.Clone()
+		shouldSync, targetTransparency, isImmutable, reason := rules.ShouldSyncAppleToGoogle(workingEv, start, loc)
 		if !shouldSync {
 			plan.Actions = append(plan.Actions, &SyncAction{
 				Type:      ActionSkip,
 				Direction: "apple_to_google",
 				Event:     aEv,
-				Reason:    "Filtered by rules (origin Google or birthday)",
+				Reason:    reason,
 			})
 			continue
 		}
 
-		contentHash := aEv.ComputeHash()
-		mapping, err := e.Store.GetByAppleUID(aEv.UID)
+		workingEv.Transparency = targetTransparency
+		workingEv.IsImmutable = isImmutable
+
+		contentHash := workingEv.ComputeHash()
+		mapping, err := e.Store.GetByAppleUID(workingEv.UID)
 		if err != nil {
-			return nil, fmt.Errorf("error reading mapping for Apple UID %s: %w", aEv.UID, err)
+			return nil, fmt.Errorf("error reading mapping for Apple UID %s: %w", workingEv.UID, err)
 		}
 
 		if mapping == nil {
 			// Check if already present in Google with the matching Apple UID property
-			if existingG, found := googleMapByAppleUID[aEv.UID]; found {
-				// Event exists in Google; verify content hash
+			if existingG, found := googleMapByAppleUID[workingEv.UID]; found {
 				gHash := existingG.ComputeHash()
 				if gHash == contentHash {
-					// In sync, just need to record mapping
 					plan.Actions = append(plan.Actions, &SyncAction{
 						Type:        ActionSkip,
 						Direction:   "apple_to_google",
-						Event:       aEv,
+						Event:       workingEv,
 						TargetID:    existingG.GoogleID,
 						Reason:      "Already exists in Google with identical content; linking state",
 						IsImmutable: isImmutable,
@@ -138,7 +131,7 @@ func (e *Engine) Plan(ctx context.Context, start, end time.Time) (*SyncPlan, err
 					plan.Actions = append(plan.Actions, &SyncAction{
 						Type:        ActionUpdateInGoogle,
 						Direction:   "apple_to_google",
-						Event:       aEv,
+						Event:       workingEv,
 						TargetID:    existingG.GoogleID,
 						Reason:      "Content changed since last sync",
 						IsImmutable: isImmutable,
@@ -148,8 +141,8 @@ func (e *Engine) Plan(ctx context.Context, start, end time.Time) (*SyncPlan, err
 				plan.Actions = append(plan.Actions, &SyncAction{
 					Type:        ActionCreateInGoogle,
 					Direction:   "apple_to_google",
-					Event:       aEv,
-					Reason:      fmt.Sprintf("New Apple event to sync (Transparency: %s)", aEv.Transparency),
+					Event:       workingEv,
+					Reason:      fmt.Sprintf("New Apple event to sync (Transparency: %s)", workingEv.Transparency),
 					IsImmutable: isImmutable,
 				})
 			}
@@ -159,7 +152,7 @@ func (e *Engine) Plan(ctx context.Context, start, end time.Time) (*SyncPlan, err
 				plan.Actions = append(plan.Actions, &SyncAction{
 					Type:        ActionUpdateInGoogle,
 					Direction:   "apple_to_google",
-					Event:       aEv,
+					Event:       workingEv,
 					Mapping:     mapping,
 					TargetID:    mapping.GoogleID,
 					Reason:      "Content changed in Apple Calendar",
@@ -169,7 +162,7 @@ func (e *Engine) Plan(ctx context.Context, start, end time.Time) (*SyncPlan, err
 				plan.Actions = append(plan.Actions, &SyncAction{
 					Type:        ActionSkip,
 					Direction:   "apple_to_google",
-					Event:       aEv,
+					Event:       workingEv,
 					Mapping:     mapping,
 					TargetID:    mapping.GoogleID,
 					Reason:      "Identical content; in sync",
@@ -182,34 +175,34 @@ func (e *Engine) Plan(ctx context.Context, start, end time.Time) (*SyncPlan, err
 	// 4. Process Google -> Apple (CrossFit / PT bookings)
 	for _, gEv := range googleEvents {
 		if gEv.Origin == "apple" {
-			// Origin is Apple; skip to prevent loop
 			continue
 		}
 
-		shouldSync, targetTransparency := rules.ShouldSyncGoogleToApple(gEv)
+		workingEv := gEv.Clone()
+		shouldSync, targetTransparency, reason := rules.ShouldSyncGoogleToApple(workingEv, start, loc)
 		if !shouldSync {
 			plan.Actions = append(plan.Actions, &SyncAction{
 				Type:      ActionSkip,
 				Direction: "google_to_apple",
 				Event:     gEv,
-				Reason:    "Non-CrossFit/PT appointment; excluded from sync",
+				Reason:    reason,
 			})
 			continue
 		}
 
-		gEv.Transparency = targetTransparency
-		contentHash := gEv.ComputeHash()
+		workingEv.Transparency = targetTransparency
+		contentHash := workingEv.ComputeHash()
 
-		mapping, err := e.Store.GetByGoogleID(gEv.GoogleID)
+		mapping, err := e.Store.GetByGoogleID(workingEv.GoogleID)
 		if err != nil {
-			return nil, fmt.Errorf("error reading mapping for Google ID %s: %w", gEv.GoogleID, err)
+			return nil, fmt.Errorf("error reading mapping for Google ID %s: %w", workingEv.GoogleID, err)
 		}
 
 		if mapping == nil {
 			plan.Actions = append(plan.Actions, &SyncAction{
 				Type:      ActionCreateInApple,
 				Direction: "google_to_apple",
-				Event:     gEv,
+				Event:     workingEv,
 				Reason:    "CrossFit / PT booking to sync to Apple Hjemme",
 			})
 		} else {
@@ -217,7 +210,7 @@ func (e *Engine) Plan(ctx context.Context, start, end time.Time) (*SyncPlan, err
 				plan.Actions = append(plan.Actions, &SyncAction{
 					Type:      ActionUpdateInApple,
 					Direction: "google_to_apple",
-					Event:     gEv,
+					Event:     workingEv,
 					Mapping:   mapping,
 					TargetID:  mapping.AppleUID,
 					Reason:    "CrossFit / PT booking updated in Google",
@@ -226,7 +219,7 @@ func (e *Engine) Plan(ctx context.Context, start, end time.Time) (*SyncPlan, err
 				plan.Actions = append(plan.Actions, &SyncAction{
 					Type:      ActionSkip,
 					Direction: "google_to_apple",
-					Event:     gEv,
+					Event:     workingEv,
 					Mapping:   mapping,
 					TargetID:  mapping.AppleUID,
 					Reason:    "CrossFit / PT booking already in sync",
@@ -246,7 +239,6 @@ func (e *Engine) Execute(ctx context.Context, plan *SyncPlan, dryRun bool) error
 		}
 
 		if dryRun {
-			// Dry-run mode: do not write
 			continue
 		}
 
@@ -285,7 +277,6 @@ func (e *Engine) Execute(ctx context.Context, plan *SyncPlan, dryRun bool) error
 			_ = e.Store.RecordLog(act.Direction, "update", act.Event.UID, act.TargetID, act.Event.Summary, act.Reason)
 
 		case ActionCreateInApple:
-			// Assign a new Apple UID if needed
 			if act.Event.UID == "" || act.Event.UID == act.Event.GoogleID {
 				act.Event.UID = fmt.Sprintf("calsync-%s", act.Event.GoogleID)
 			}
@@ -308,7 +299,6 @@ func (e *Engine) Execute(ctx context.Context, plan *SyncPlan, dryRun bool) error
 
 		case ActionUpdateInApple:
 			if act.IsImmutable {
-				// Strict safeguard: Kid custody schedules must never be modified in Apple
 				return fmt.Errorf("refusing to update immutable event '%s' in Apple Calendar", act.Event.Summary)
 			}
 			if err := e.AppleClient.PutEvent(e.AppleCalendarURL, act.Event); err != nil {
