@@ -1,24 +1,12 @@
 package rules
 
 import (
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
 	"calendar-sync/pkg/models"
 )
-
-var birthdayRegex = regexp.MustCompile(`(?i)(bursdag|birthday|fødselsdag|bday|b-day|\b\d+\s*-?\s*års?(\s*lag|\s*dag)?\b)`)
-
-// IsBirthday checks if an event is a birthday celebration or reminder
-func IsBirthday(summary string) bool {
-	norm := strings.TrimSpace(summary)
-	if norm == "" {
-		return false
-	}
-	return birthdayRegex.MatchString(norm)
-}
 
 // IsCustodySchedule checks if an event corresponds to the kid custody rotation
 // Matches: "Guttene til TK", "Guttene til LS"
@@ -27,34 +15,23 @@ func IsCustodySchedule(summary string) bool {
 	return strings.Contains(norm, "guttene til tk") || strings.Contains(norm, "guttene til ls")
 }
 
-// IsCrossFitOrPT checks if a Google event is a CrossFit or Personal Trainer booking
-func IsCrossFitOrPT(summary string) bool {
-	norm := strings.ToLower(strings.TrimSpace(summary))
-	if norm == "" {
+// IsPrivatePrefix checks if an event summary begins with "X " or "x "
+func IsPrivatePrefix(summary string) bool {
+	s := strings.TrimSpace(summary)
+	return strings.HasPrefix(s, "X ") || strings.HasPrefix(s, "x ")
+}
+
+// ApplyPrivacyMask masks the event summary to "Privat" and clears description & location
+// if the event summary is prefixed with "X " or "x ".
+// Returns true if privacy masking was applied.
+func ApplyPrivacyMask(ev *models.Event) bool {
+	if !IsPrivatePrefix(ev.Summary) {
 		return false
 	}
-
-	keywords := []string{
-		"crossfit",
-		"cross fit",
-		"cf ",
-		" cf",
-		"pt ",
-		" pt",
-		"personlig trener",
-		"trening med",
-	}
-
-	if norm == "cf" || norm == "pt" {
-		return true
-	}
-
-	for _, kw := range keywords {
-		if strings.Contains(norm, kw) {
-			return true
-		}
-	}
-	return false
+	ev.Summary = "Privat"
+	ev.Description = ""
+	ev.Location = ""
+	return true
 }
 
 // NormalizeToWindow ensures events start within or on the sync window (>= minDate).
@@ -179,7 +156,6 @@ func NormalizeToWindow(ev *models.Event, minDate time.Time, loc *time.Location) 
 func ShouldSyncAppleToGoogle(ev *models.Event, minDate time.Time, loc *time.Location) (bool, string, bool, string) {
 	summaryNorm := strings.ToLower(strings.TrimSpace(ev.Summary))
 
-	// Skip empty summaries or noise
 	if summaryNorm == "" {
 		return false, "", false, "Empty summary"
 	}
@@ -187,11 +163,6 @@ func ShouldSyncAppleToGoogle(ev *models.Event, minDate time.Time, loc *time.Loca
 	// Never sync back events that originated from Google
 	if ev.Origin == "google" {
 		return false, "", false, "Loop prevention: originated from Google"
-	}
-
-	// LOCKED RULE: Exclude all birthdays
-	if IsBirthday(ev.Summary) {
-		return false, "", false, "Filtered: Birthday excluded by rule"
 	}
 
 	// Ensure event falls into sync window (>= minDate) and advance recurrence if needed
@@ -212,6 +183,7 @@ func ShouldSyncAppleToGoogle(ev *models.Event, minDate time.Time, loc *time.Loca
 }
 
 // ShouldSyncGoogleToApple determines if a Google Calendar event should be propagated to Apple Hjemme
+// All user appointments from Google sync to Apple Hjemme unless they originated from Apple.
 // Returns: shouldSync, targetTransparency, reason
 func ShouldSyncGoogleToApple(ev *models.Event, minDate time.Time, loc *time.Location) (bool, string, string) {
 	summaryNorm := strings.ToLower(strings.TrimSpace(ev.Summary))
@@ -224,20 +196,11 @@ func ShouldSyncGoogleToApple(ev *models.Event, minDate time.Time, loc *time.Loca
 		return false, "", "Loop prevention: originated from Apple"
 	}
 
-	// Exclude birthdays on Google side too
-	if IsBirthday(ev.Summary) {
-		return false, "", "Filtered: Birthday excluded"
-	}
-
 	// Check window
 	if !NormalizeToWindow(ev, minDate, loc) {
 		return false, "", "Event ended prior to sync window"
 	}
 
-	// Rule 2: CrossFit / PT Appointments
-	if IsCrossFitOrPT(ev.Summary) {
-		return true, "opaque", "CrossFit / PT booking"
-	}
-
-	return false, "", "Not a CrossFit/PT appointment"
+	// All other Google user events sync to Apple Hjemme as busy timed blocks
+	return true, "opaque", "Google calendar event"
 }

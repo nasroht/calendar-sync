@@ -7,47 +7,44 @@ import (
 	"calendar-sync/pkg/models"
 )
 
-func TestBirthdayFilter(t *testing.T) {
-	birthdays := []string{
-		"Hanna bursdag",
-		"Christina bøhmer bursdag",
-		"TK bursdag",
-		"Tante Marta 80-års lag",
-		"Ole 50 år",
-		"John birthday",
-		"Kari fødselsdag",
-		"B-day party",
+func TestPrivacyMasking(t *testing.T) {
+	cases := []struct {
+		input       string
+		isPrivate   bool
+		expectedSum string
+	}{
+		{"X Doctor appointment", true, "Privat"},
+		{"x Secret meeting", true, "Privat"},
+		{"X  Double space meeting", true, "Privat"},
+		{"CF PT session", false, "CF PT session"},
+		{"Family dinner", false, "Family dinner"},
+		{"Xmas party", false, "Xmas party"}, // No space after X
 	}
 
-	for _, b := range birthdays {
-		if !IsBirthday(b) {
-			t.Errorf("Expected IsBirthday('%s') to be true", b)
-		}
-
+	for _, tc := range cases {
 		ev := &models.Event{
-			Summary: b,
-			Origin:  "apple",
+			Summary:     tc.input,
+			Description: "Confidential notes",
+			Location:    "Secret clinic",
+			Origin:      "google",
 		}
-		loc, _ := time.LoadLocation("Europe/Oslo")
-		minDate := time.Date(2026, 11, 1, 0, 0, 0, 0, loc)
-		shouldSync, _, _, reason := ShouldSyncAppleToGoogle(ev, minDate, loc)
-		if shouldSync {
-			t.Errorf("Expected birthday '%s' to be excluded from sync, reason: %s", b, reason)
+
+		masked := ApplyPrivacyMask(ev)
+		if masked != tc.isPrivate {
+			t.Errorf("[%s] Expected masked=%v, got %v", tc.input, tc.isPrivate, masked)
 		}
-	}
 
-	nonBirthdays := []string{
-		"Guttene til TK",
-		"Guttene til LS",
-		"Erik gitar",
-		"CF",
-		"Fotballtrening G14",
-		"Levere bil til EU-kontroll",
-	}
+		if ev.Summary != tc.expectedSum {
+			t.Errorf("[%s] Expected summary %s, got %s", tc.input, tc.expectedSum, ev.Summary)
+		}
 
-	for _, nb := range nonBirthdays {
-		if IsBirthday(nb) {
-			t.Errorf("Expected IsBirthday('%s') to be false", nb)
+		if tc.isPrivate {
+			if ev.Description != "" {
+				t.Errorf("[%s] Expected description to be cleared, got '%s'", tc.input, ev.Description)
+			}
+			if ev.Location != "" {
+				t.Errorf("[%s] Expected location to be cleared, got '%s'", tc.input, ev.Location)
+			}
 		}
 	}
 }
@@ -67,6 +64,8 @@ func TestCustodyRules(t *testing.T) {
 		{"guttene til tk", true, "transparent", true},
 		{"Erik gitar", false, "opaque", false},
 		{"Fotballtrening G14", false, "opaque", false},
+		{"Tante Marta 80-års lag", false, "opaque", false},
+		{"Hanna bursdag", false, "opaque", false},
 	}
 
 	for _, tc := range cases {
@@ -90,7 +89,7 @@ func TestCustodyRules(t *testing.T) {
 	}
 }
 
-func TestCrossFitRules(t *testing.T) {
+func TestGoogleToAppleRules(t *testing.T) {
 	loc, _ := time.LoadLocation("Europe/Oslo")
 	minDate := time.Date(2026, 11, 1, 0, 0, 0, 0, loc)
 
@@ -100,11 +99,10 @@ func TestCrossFitRules(t *testing.T) {
 	}{
 		{"CrossFit Session", true},
 		{"CF PT", true},
-		{"CF", true},
-		{"PT time", true},
-		{"Personlig trener", true},
-		{"Dentist appointment", false},
-		{"Work meeting", false},
+		{"X Doctor appointment", true},
+		{"x Personal matter", true},
+		{"Client project review", true},
+		{"Dentist appointment", true},
 	}
 
 	for _, tc := range cases {
@@ -143,7 +141,7 @@ func TestLoopPrevention(t *testing.T) {
 
 	// Event from Google should not sync back from Apple to Google
 	googleOriginInApple := &models.Event{
-		Summary:   "CF",
+		Summary:   "Privat",
 		Origin:    "google",
 		IsAllDay:  true,
 		StartDate: "2026-11-05",

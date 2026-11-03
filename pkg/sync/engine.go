@@ -32,6 +32,8 @@ type SyncAction struct {
 	TargetID    string
 	Reason      string
 	IsImmutable bool
+	IsPrivate   bool
+	ContentHash string
 }
 
 type SyncPlan struct {
@@ -74,7 +76,7 @@ func (e *Engine) Plan(ctx context.Context, start, end time.Time, loc *time.Locat
 	}
 	plan.AppleEventCount = len(appleEvents)
 
-	// 2. Fetch Google Calendar events
+	// 2. Fetch Google Calendar events (excluding virtual birthday events)
 	googleEvents, err := e.GoogleClient.ListEvents(e.GoogleCalendarID, start, end)
 	if err != nil {
 		return nil, fmt.Errorf("failed to fetch google events: %w", err)
@@ -126,6 +128,7 @@ func (e *Engine) Plan(ctx context.Context, start, end time.Time, loc *time.Locat
 						TargetID:    existingG.GoogleID,
 						Reason:      "Already exists in Google with identical content; linking state",
 						IsImmutable: isImmutable,
+						ContentHash: contentHash,
 					})
 				} else {
 					plan.Actions = append(plan.Actions, &SyncAction{
@@ -135,6 +138,7 @@ func (e *Engine) Plan(ctx context.Context, start, end time.Time, loc *time.Locat
 						TargetID:    existingG.GoogleID,
 						Reason:      "Content changed since last sync",
 						IsImmutable: isImmutable,
+						ContentHash: contentHash,
 					})
 				}
 			} else {
@@ -144,6 +148,7 @@ func (e *Engine) Plan(ctx context.Context, start, end time.Time, loc *time.Locat
 					Event:       workingEv,
 					Reason:      fmt.Sprintf("New Apple event to sync (Transparency: %s)", workingEv.Transparency),
 					IsImmutable: isImmutable,
+					ContentHash: contentHash,
 				})
 			}
 		} else {
@@ -157,6 +162,7 @@ func (e *Engine) Plan(ctx context.Context, start, end time.Time, loc *time.Locat
 					TargetID:    mapping.GoogleID,
 					Reason:      "Content changed in Apple Calendar",
 					IsImmutable: isImmutable,
+					ContentHash: contentHash,
 				})
 			} else {
 				plan.Actions = append(plan.Actions, &SyncAction{
@@ -167,12 +173,13 @@ func (e *Engine) Plan(ctx context.Context, start, end time.Time, loc *time.Locat
 					TargetID:    mapping.GoogleID,
 					Reason:      "Identical content; in sync",
 					IsImmutable: isImmutable,
+					ContentHash: contentHash,
 				})
 			}
 		}
 	}
 
-	// 4. Process Google -> Apple (CrossFit / PT bookings)
+	// 4. Process Google -> Apple
 	for _, gEv := range googleEvents {
 		if gEv.Origin == "apple" {
 			continue
@@ -191,38 +198,52 @@ func (e *Engine) Plan(ctx context.Context, start, end time.Time, loc *time.Locat
 		}
 
 		workingEv.Transparency = targetTransparency
-		contentHash := workingEv.ComputeHash()
+		isPrivate := rules.ApplyPrivacyMask(workingEv)
 
-		mapping, err := e.Store.GetByGoogleID(workingEv.GoogleID)
+		// Compute hash on the source Google event to detect title/time/location updates
+		contentHash := gEv.ComputeHash()
+
+		mapping, err := e.Store.GetByGoogleID(gEv.GoogleID)
 		if err != nil {
-			return nil, fmt.Errorf("error reading mapping for Google ID %s: %w", workingEv.GoogleID, err)
+			return nil, fmt.Errorf("error reading mapping for Google ID %s: %w", gEv.GoogleID, err)
+		}
+
+		privateStr := ""
+		if isPrivate {
+			privateStr = " [PRIVATE MASKED]"
 		}
 
 		if mapping == nil {
 			plan.Actions = append(plan.Actions, &SyncAction{
-				Type:      ActionCreateInApple,
-				Direction: "google_to_apple",
-				Event:     workingEv,
-				Reason:    "CrossFit / PT booking to sync to Apple Hjemme",
+				Type:        ActionCreateInApple,
+				Direction:   "google_to_apple",
+				Event:       workingEv,
+				Reason:      fmt.Sprintf("Google event to sync to Apple Hjemme%s", privateStr),
+				IsPrivate:   isPrivate,
+				ContentHash: contentHash,
 			})
 		} else {
 			if mapping.ContentHash != contentHash {
 				plan.Actions = append(plan.Actions, &SyncAction{
-					Type:      ActionUpdateInApple,
-					Direction: "google_to_apple",
-					Event:     workingEv,
-					Mapping:   mapping,
-					TargetID:  mapping.AppleUID,
-					Reason:    "CrossFit / PT booking updated in Google",
+					Type:        ActionUpdateInApple,
+					Direction:   "google_to_apple",
+					Event:       workingEv,
+					Mapping:     mapping,
+					TargetID:    mapping.AppleUID,
+					Reason:      fmt.Sprintf("Google event updated%s", privateStr),
+					IsPrivate:   isPrivate,
+					ContentHash: contentHash,
 				})
 			} else {
 				plan.Actions = append(plan.Actions, &SyncAction{
-					Type:      ActionSkip,
-					Direction: "google_to_apple",
-					Event:     workingEv,
-					Mapping:   mapping,
-					TargetID:  mapping.AppleUID,
-					Reason:    "CrossFit / PT booking already in sync",
+					Type:        ActionSkip,
+					Direction:   "google_to_apple",
+					Event:       workingEv,
+					Mapping:     mapping,
+					TargetID:    mapping.AppleUID,
+					Reason:      "Google event already in sync",
+					IsPrivate:   isPrivate,
+					ContentHash: contentHash,
 				})
 			}
 		}
@@ -257,7 +278,7 @@ func (e *Engine) Execute(ctx context.Context, plan *SyncPlan, dryRun bool) error
 				AppleETag:   act.Event.AppleETag,
 				GoogleID:    gid,
 				Summary:     act.Event.Summary,
-				ContentHash: act.Event.ComputeHash(),
+				ContentHash: act.ContentHash,
 				IsImmutable: act.IsImmutable,
 			}
 			if err := e.Store.SaveMapping(mapping); err != nil {
@@ -270,7 +291,7 @@ func (e *Engine) Execute(ctx context.Context, plan *SyncPlan, dryRun bool) error
 				return fmt.Errorf("failed to update Google event %s: %w", act.TargetID, err)
 			}
 			if act.Mapping != nil {
-				act.Mapping.ContentHash = act.Event.ComputeHash()
+				act.Mapping.ContentHash = act.ContentHash
 				act.Mapping.Summary = act.Event.Summary
 				_ = e.Store.SaveMapping(act.Mapping)
 			}
@@ -289,7 +310,7 @@ func (e *Engine) Execute(ctx context.Context, plan *SyncPlan, dryRun bool) error
 				AppleUID:    act.Event.UID,
 				GoogleID:    act.Event.GoogleID,
 				Summary:     act.Event.Summary,
-				ContentHash: act.Event.ComputeHash(),
+				ContentHash: act.ContentHash,
 				IsImmutable: false,
 			}
 			if err := e.Store.SaveMapping(mapping); err != nil {
@@ -305,7 +326,7 @@ func (e *Engine) Execute(ctx context.Context, plan *SyncPlan, dryRun bool) error
 				return fmt.Errorf("failed to update Apple event '%s': %w", act.Event.Summary, err)
 			}
 			if act.Mapping != nil {
-				act.Mapping.ContentHash = act.Event.ComputeHash()
+				act.Mapping.ContentHash = act.ContentHash
 				act.Mapping.Summary = act.Event.Summary
 				_ = e.Store.SaveMapping(act.Mapping)
 			}

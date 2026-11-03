@@ -71,6 +71,13 @@ func (c *Client) ListEvents(calendarID string, start, end time.Time) ([]*models.
 		if item.Status == "cancelled" {
 			continue
 		}
+		// Skip Google Contacts virtual birthday events
+		if item.EventType == "birthday" {
+			continue
+		}
+		if strings.HasSuffix(item.Summary, "'s birthday") || strings.HasSuffix(item.Summary, "’s birthday") {
+			continue
+		}
 
 		ev := &models.Event{
 			GoogleID:    item.Id,

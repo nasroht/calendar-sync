@@ -181,13 +181,21 @@ func main() {
 
 			case syncpkg.ActionCreateInApple:
 				creates++
-				fmt.Printf(" [+] CREATE in Apple (%s): '%s' [CROSSFIT/PT]\n", appleCal.DisplayName, act.Event.Summary)
+				privStr := ""
+				if act.IsPrivate {
+					privStr = " [PRIVATE MASKED]"
+				}
+				fmt.Printf(" [+] CREATE in Apple (%s): '%s'%s\n", appleCal.DisplayName, act.Event.Summary, privStr)
 				fmt.Printf("     When: %s | Transparency: %s\n", act.Event.DisplayTime(), act.Event.Transparency)
 				fmt.Printf("     Reason: %s\n\n", act.Reason)
 
 			case syncpkg.ActionUpdateInApple:
 				updates++
-				fmt.Printf(" [~] UPDATE in Apple (%s): '%s'\n", appleCal.DisplayName, act.Event.Summary)
+				privStr := ""
+				if act.IsPrivate {
+					privStr = " [PRIVATE MASKED]"
+				}
+				fmt.Printf(" [~] UPDATE in Apple (%s): '%s'%s\n", appleCal.DisplayName, act.Event.Summary, privStr)
 				fmt.Printf("     When: %s\n", act.Event.DisplayTime())
 				fmt.Printf("     Reason: %s\n\n", act.Reason)
 
