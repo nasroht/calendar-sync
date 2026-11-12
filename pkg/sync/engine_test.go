@@ -1329,4 +1329,152 @@ func TestMultiSource_OptionARouting(t *testing.T) {
 			}
 		}
 	}
+
+	// =========================================================================
+	// PHASE 4: Edit description on Google for Option A event -> stays unmasked in Privat iCloud
+	// =========================================================================
+	mockGoogle.Events[xGID].Description = "Updated private lunch restaurant"
+	mockGoogle.Events[xGID].GoogleETag = "etag-g-x2"
+
+	plan4, err := engine.Plan(ctx, start, end, loc)
+	if err != nil {
+		t.Fatalf("Plan4 error: %v", err)
+	}
+	var xUpdatedInApple bool
+	for _, act := range plan4.Actions {
+		if act.Type == ActionUpdateInApple && act.Event.Summary == "Hemmelig lunsj" {
+			xUpdatedInApple = true
+			if act.Event.Description != "Updated private lunch restaurant" {
+				t.Errorf("Expected unmasked description preserved in Privat iCloud, got '%s'", act.Event.Description)
+			}
+		}
+	}
+	if !xUpdatedInApple {
+		t.Errorf("Expected ActionUpdateInApple for 'Hemmelig lunsj' after Google edit")
+	}
+}
+
+func TestRecurringWindowRoll_NoFalseConcurrentWrites(t *testing.T) {
+	tmpDir := t.TempDir()
+	store, err := storage.NewStore(filepath.Join(tmpDir, "test_roll.db"))
+	if err != nil {
+		t.Fatalf("Failed to open test store: %v", err)
+	}
+	defer store.Close()
+
+	loc, _ := time.LoadLocation("Europe/Oslo")
+	ctx := context.Background()
+	mockApple := NewMockApple()
+	mockGoogle := NewMockGoogle()
+	engine := NewEngine(mockApple, mockGoogle, store, "/calendars/hjemme/", "primary")
+
+	// 1. Historical weekly Tuesday series ("Erik gitar"), biweekly custody ("Guttene til TK"), yearly ("Hanna bursdag")
+	gitarUID := "apple-gitar-uid"
+	mockApple.Events[gitarUID] = &models.Event{
+		UID:           gitarUID,
+		AppleHref:     "/calendars/hjemme/" + gitarUID + ".ics",
+		AppleETag:     "etag-gitar-1",
+		Summary:       "Erik gitar",
+		StartDateTime: time.Date(2025, 9, 2, 17, 30, 0, 0, loc),
+		EndDateTime:   time.Date(2025, 9, 2, 18, 0, 0, 0, loc),
+		Recurrence:    []string{"FREQ=WEEKLY"},
+		Transparency:  "opaque",
+		Origin:        "apple",
+	}
+
+	custodyUID := "apple-tk-uid"
+	mockApple.Events[custodyUID] = &models.Event{
+		UID:          custodyUID,
+		AppleHref:    "/calendars/hjemme/" + custodyUID + ".ics",
+		AppleETag:    "etag-tk-1",
+		Summary:      "Guttene til TK",
+		IsAllDay:     true,
+		StartDate:    "2024-10-07",
+		EndDate:      "2024-10-15",
+		Recurrence:   []string{"FREQ=WEEKLY;INTERVAL=2"},
+		Transparency: "opaque",
+		Origin:       "apple",
+	}
+
+	birthdayUID := "apple-hanna-uid"
+	mockApple.Events[birthdayUID] = &models.Event{
+		UID:           birthdayUID,
+		AppleHref:     "/calendars/hjemme/" + birthdayUID + ".ics",
+		AppleETag:     "etag-hanna-1",
+		Summary:       "Hanna bursdag",
+		StartDateTime: time.Date(2018, 12, 29, 9, 0, 0, 0, loc),
+		EndDateTime:   time.Date(2018, 12, 29, 10, 0, 0, 0, loc),
+		Recurrence:    []string{"FREQ=YEARLY"},
+		Transparency:  "opaque",
+		Origin:        "apple",
+	}
+
+	// Day 1: Sync on 2026-11-03
+	day1 := time.Date(2026, 11, 3, 0, 0, 0, 0, loc)
+	plan1, err := engine.Plan(ctx, day1, day1.AddDate(0, 0, 180), loc)
+	if err != nil {
+		t.Fatalf("Plan1 error: %v", err)
+	}
+	if err := engine.Execute(ctx, plan1, false); err != nil {
+		t.Fatalf("Execute1 error: %v", err)
+	}
+
+	// Verify Apple master DTSTART stayed untouched on 2025-09-02
+	if mockApple.Events[gitarUID].StartDateTime.Year() != 2025 {
+		t.Fatalf("Expected Apple master series year 2025, got %v", mockApple.Events[gitarUID].StartDateTime)
+	}
+
+	// Day 2: Simulate cron rolling forward to 2026-11-12 (crosses Nov 3 and Nov 10 occurrences!)
+	day2 := time.Date(2026, 11, 12, 0, 0, 0, 0, loc)
+	plan2, err := engine.Plan(ctx, day2, day2.AddDate(0, 0, 180), loc)
+	if err != nil {
+		t.Fatalf("Plan2 error: %v", err)
+	}
+	for _, act := range plan2.Actions {
+		if act.Type != ActionSkip {
+			t.Errorf("Midnight roll regression: expected ActionSkip on %s, got %s (Reason: %s)",
+				act.Event.Summary, act.Type, act.Reason)
+		}
+	}
+
+	// Day 3: Roll forward again to 2026-11-25, and make a genuine Apple-only edit to Erik gitar
+	day3 := time.Date(2026, 11, 25, 0, 0, 0, 0, loc)
+	mockApple.Events[gitarUID].Description = "Ta med noter"
+	mockApple.Events[gitarUID].AppleETag = "etag-gitar-2"
+	mockApple.Events[gitarUID].LastModified = day3.Add(10 * time.Hour)
+
+	plan3, err := engine.Plan(ctx, day3, day3.AddDate(0, 0, 180), loc)
+	if err != nil {
+		t.Fatalf("Plan3 error: %v", err)
+	}
+	var gitarUpdatedGoogle bool
+	for _, act := range plan3.Actions {
+		if act.Event.Summary == "Erik gitar" {
+			if act.Type != ActionUpdateInGoogle {
+				t.Errorf("Expected ActionUpdateInGoogle for genuine Apple edit across window roll, got %s (%s)", act.Type, act.Reason)
+			} else {
+				gitarUpdatedGoogle = true
+			}
+		} else if act.Type != ActionSkip {
+			t.Errorf("Expected ActionSkip for unchanged series %s across window roll, got %s", act.Event.Summary, act.Type)
+		}
+	}
+	if !gitarUpdatedGoogle {
+		t.Errorf("Expected Erik gitar update to propagate to Google")
+	}
+	if err := engine.Execute(ctx, plan3, false); err != nil {
+		t.Fatalf("Execute3 error: %v", err)
+	}
+
+	// Day 4: Roll past Hanna bursdag (2027-01-15) -> must remain 100% ActionSkip
+	day4 := time.Date(2027, 1, 15, 0, 0, 0, 0, loc)
+	plan4, err := engine.Plan(ctx, day4, day4.AddDate(0, 0, 180), loc)
+	if err != nil {
+		t.Fatalf("Plan4 error: %v", err)
+	}
+	for _, act := range plan4.Actions {
+		if act.Type != ActionSkip {
+			t.Errorf("Expected ActionSkip on Day 4 for %s, got %s (%s)", act.Event.Summary, act.Type, act.Reason)
+		}
+	}
 }

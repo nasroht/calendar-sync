@@ -130,15 +130,6 @@ func (e *Engine) Plan(ctx context.Context, start, end time.Time, loc *time.Locat
 	}
 	plan.GoogleEventCount = len(googleEvents)
 
-	// Normalize recurring series to sync window so recurring events from past years (e.g. 2018, 2024)
-	// are consistently evaluated and synchronized on their active recurrence.
-	for _, ev := range appleEvents {
-		rules.NormalizeToWindow(ev, start, loc)
-	}
-	for _, ev := range googleEvents {
-		rules.NormalizeToWindow(ev, start, loc)
-	}
-
 	// Index Apple events by UID and by GoogleID (if tagged)
 	appleByUID := make(map[string]*models.Event)
 	appleByGoogleID := make(map[string]*models.Event)
@@ -188,6 +179,7 @@ func (e *Engine) Plan(ctx context.Context, start, end time.Time, loc *time.Locat
 		// Case 1.1: Event exists in BOTH Apple and Google -> 3-Way Diff
 		// ---------------------------------------------------------------------
 		if aExists && gExists {
+			isPrivCal := e.isPrivateAppleEvent(aEv, m)
 			workingAppleEv := aEv.Clone()
 			if m.IsImmutable {
 				workingAppleEv.Transparency = "transparent"
@@ -216,12 +208,43 @@ func (e *Engine) Plan(ctx context.Context, start, end time.Time, loc *time.Locat
 				continue
 			}
 
+			// Guard against recurring baseline drift from legacy normalized snapshots or identical concurrent convergence
+			appleETagUnchanged := m.AppleETag != "" && aEv.AppleETag == m.AppleETag
+			googleETagUnchanged := m.GoogleETag != "" && gEv.GoogleETag == m.GoogleETag
+			isLegacyAppleMigration := appleChanged && !googleChanged && len(workingAppleEv.Recurrence) > 0 && appleETagUnchanged
+			isLegacyGoogleMigration := googleChanged && !appleChanged && len(gEv.Recurrence) > 0 && googleETagUnchanged
+			isDualConvergence := appleChanged && googleChanged
+
+			if (isLegacyAppleMigration || isLegacyGoogleMigration || isDualConvergence) &&
+				eventsEquivalent(workingAppleEv, gEv, m, isPrivCal, loc) {
+				updated := *m
+				updated.AppleETag = aEv.AppleETag
+				updated.GoogleETag = gEv.GoogleETag
+				skipReason := "In sync (aligned recurring baseline snapshot)"
+				if isDualConvergence {
+					skipReason = "In sync (Apple and Google hold identical event state)"
+				}
+				plan.Actions = append(plan.Actions, &SyncAction{
+					Type:           ActionSkip,
+					Direction:      "two_way",
+					Event:          gEv,
+					Mapping:        &updated,
+					TargetID:       m.GoogleID,
+					Reason:         skipReason,
+					IsImmutable:    m.IsImmutable,
+					IsPrivate:      m.IsPrivateMasked,
+					BaseAppleHash:  currAppleHash,
+					BaseGoogleHash: currGoogleHash,
+					BaseTimeHash:   aEv.TimeHash(),
+				})
+				continue
+			}
+
 			// Subcase: Google changed, Apple did NOT change -> Push Google -> Apple
 			if googleChanged && !appleChanged {
 				if m.IsImmutable {
 					// Custody events are strictly immutable in Apple Calendar: restore Google to match Apple!
-					workingEv := aEv.Clone()
-					workingEv.Transparency = "transparent"
+					workingEv := buildGoogleUpdateFromApple(aEv, gEv, m, start, loc)
 					plan.Actions = append(plan.Actions, &SyncAction{
 						Type:           ActionUpdateInGoogle,
 						Direction:      "apple_to_google",
@@ -238,14 +261,11 @@ func (e *Engine) Plan(ctx context.Context, start, end time.Time, loc *time.Locat
 					continue
 				}
 
-				workingEv := gEv.Clone()
-				isPrivate := rules.IsPrivatePrefix(gEv.Summary)
-				if isPrivate || m.IsPrivateMasked {
-					rules.ApplyPrivacyMask(workingEv)
+				workingEv, isPrivFlag := buildAppleUpdateFromGoogle(gEv, m, isPrivCal)
+				targetCalName := "Hjemme"
+				if isPrivCal {
+					targetCalName = "Privat iCloud"
 				}
-				workingEv.UID = m.AppleUID
-				workingEv.AppleHref = m.AppleHref
-				workingEv.AppleETag = m.AppleETag
 
 				plan.Actions = append(plan.Actions, &SyncAction{
 					Type:           ActionUpdateInApple,
@@ -253,9 +273,9 @@ func (e *Engine) Plan(ctx context.Context, start, end time.Time, loc *time.Locat
 					Event:          workingEv,
 					Mapping:        m,
 					TargetID:       m.AppleUID,
-					Reason:         "Modified in Google Calendar -> updating Apple Hjemme",
+					Reason:         fmt.Sprintf("Modified in Google Calendar -> updating Apple %s", targetCalName),
 					IsImmutable:    m.IsImmutable,
-					IsPrivate:      isPrivate || m.IsPrivateMasked,
+					IsPrivate:      isPrivFlag,
 					BaseAppleHash:  workingEv.ComputeHash(),
 					BaseGoogleHash: currGoogleHash,
 					BaseTimeHash:   gEv.TimeHash(),
@@ -266,31 +286,10 @@ func (e *Engine) Plan(ctx context.Context, start, end time.Time, loc *time.Locat
 			// Subcase: Apple changed, Google did NOT change -> THE DENTIST SCENARIO!
 			// (e.g. Ex-wife rescheduled dentist appointment on her iPhone)
 			if appleChanged && !googleChanged {
-				workingEv := gEv.Clone()
-
-				// If private masked: preserve Google's private title & notes, but update time!
-				if m.IsPrivateMasked {
-					workingEv.IsAllDay = aEv.IsAllDay
-					workingEv.StartDate = aEv.StartDate
-					workingEv.EndDate = aEv.EndDate
-					workingEv.StartDateTime = aEv.StartDateTime
-					workingEv.EndDateTime = aEv.EndDateTime
-					workingEv.Recurrence = aEv.Recurrence
-				} else {
-					// Public family event: update full summary and time
-					workingEv.Summary = aEv.Summary
-					workingEv.Description = aEv.Description
-					workingEv.Location = aEv.Location
-					workingEv.IsAllDay = aEv.IsAllDay
-					workingEv.StartDate = aEv.StartDate
-					workingEv.EndDate = aEv.EndDate
-					workingEv.StartDateTime = aEv.StartDateTime
-					workingEv.EndDateTime = aEv.EndDateTime
-					workingEv.Recurrence = aEv.Recurrence
-				}
-
-				if m.IsImmutable {
-					workingEv.Transparency = "transparent"
+				workingEv := buildGoogleUpdateFromApple(aEv, gEv, m, start, loc)
+				reason := "Modified in Apple Hjemme (ex-wife/family) -> updating Google Calendar"
+				if isPrivCal {
+					reason = "Modified in Apple Privat iCloud -> updating Google Calendar"
 				}
 
 				plan.Actions = append(plan.Actions, &SyncAction{
@@ -299,7 +298,7 @@ func (e *Engine) Plan(ctx context.Context, start, end time.Time, loc *time.Locat
 					Event:          workingEv,
 					Mapping:        m,
 					TargetID:       m.GoogleID,
-					Reason:         "Modified in Apple Hjemme (ex-wife/family) -> updating Google Calendar",
+					Reason:         reason,
 					IsImmutable:    m.IsImmutable,
 					IsPrivate:      m.IsPrivateMasked,
 					BaseAppleHash:  currAppleHash,
@@ -313,23 +312,7 @@ func (e *Engine) Plan(ctx context.Context, start, end time.Time, loc *time.Locat
 			if appleChanged && googleChanged {
 				if m.IsImmutable || aEv.LastModified.After(gEv.LastModified) {
 					// Apple is newer, or event is immutable custody (Apple is strictly authoritative)
-					workingEv := gEv.Clone()
-					if m.IsPrivateMasked {
-						workingEv.IsAllDay = aEv.IsAllDay
-						workingEv.StartDate = aEv.StartDate
-						workingEv.EndDate = aEv.EndDate
-						workingEv.StartDateTime = aEv.StartDateTime
-						workingEv.EndDateTime = aEv.EndDateTime
-					} else {
-						workingEv.Summary = aEv.Summary
-						workingEv.Description = aEv.Description
-						workingEv.Location = aEv.Location
-						workingEv.IsAllDay = aEv.IsAllDay
-						workingEv.StartDate = aEv.StartDate
-						workingEv.EndDate = aEv.EndDate
-						workingEv.StartDateTime = aEv.StartDateTime
-						workingEv.EndDateTime = aEv.EndDateTime
-					}
+					workingEv := buildGoogleUpdateFromApple(aEv, gEv, m, start, loc)
 					plan.Actions = append(plan.Actions, &SyncAction{
 						Type:           ActionUpdateInGoogle,
 						Direction:      "apple_to_google",
@@ -345,13 +328,11 @@ func (e *Engine) Plan(ctx context.Context, start, end time.Time, loc *time.Locat
 					})
 				} else {
 					// Google is newer
-					workingEv := gEv.Clone()
-					isPrivate := rules.IsPrivatePrefix(gEv.Summary)
-					if isPrivate || m.IsPrivateMasked {
-						rules.ApplyPrivacyMask(workingEv)
+					workingEv, isPrivFlag := buildAppleUpdateFromGoogle(gEv, m, isPrivCal)
+					targetCalName := "Hjemme"
+					if isPrivCal {
+						targetCalName = "Privat iCloud"
 					}
-					workingEv.UID = m.AppleUID
-					workingEv.AppleHref = m.AppleHref
 
 					plan.Actions = append(plan.Actions, &SyncAction{
 						Type:           ActionUpdateInApple,
@@ -359,9 +340,9 @@ func (e *Engine) Plan(ctx context.Context, start, end time.Time, loc *time.Locat
 						Event:          workingEv,
 						Mapping:        m,
 						TargetID:       m.AppleUID,
-						Reason:         "Concurrent edit: Google is newer (LWW) -> updating Apple Hjemme",
+						Reason:         fmt.Sprintf("Concurrent edit: Google is newer (LWW) -> updating Apple %s", targetCalName),
 						IsImmutable:    m.IsImmutable,
-						IsPrivate:      isPrivate || m.IsPrivateMasked,
+						IsPrivate:      isPrivFlag,
 						BaseAppleHash:  workingEv.ComputeHash(),
 						BaseGoogleHash: currGoogleHash,
 						BaseTimeHash:   gEv.TimeHash(),
@@ -465,6 +446,11 @@ func (e *Engine) Plan(ctx context.Context, start, end time.Time, loc *time.Locat
 		workingEv.Transparency = targetTransparency
 		workingEv.IsImmutable = isImmutable
 
+		rawAppleForHash := aEv.Clone()
+		rawAppleForHash.Transparency = targetTransparency
+		rawAppleForHash.IsImmutable = isImmutable
+		rawAppleHash := rawAppleForHash.ComputeHash()
+
 		// Check if already in Google by tag (e.g. SQLite was deleted, but Google already has the event!)
 		if existingG, found := googleByAppleUID[workingEv.UID]; found {
 			processedGoogleIDs[existingG.GoogleID] = true
@@ -476,9 +462,9 @@ func (e *Engine) Plan(ctx context.Context, start, end time.Time, loc *time.Locat
 				GoogleID:        existingG.GoogleID,
 				GoogleETag:      existingG.GoogleETag,
 				Summary:         workingEv.Summary,
-				BaseAppleHash:   workingEv.ComputeHash(),
+				BaseAppleHash:   rawAppleHash,
 				BaseGoogleHash:  existingG.ComputeHash(),
-				BaseTimeHash:    workingEv.TimeHash(),
+				BaseTimeHash:    aEv.TimeHash(),
 				IsPrivateMasked: isPrivate || rules.IsPrivatePrefix(existingG.Summary),
 				IsImmutable:     isImmutable,
 				Status:          "active",
@@ -492,9 +478,9 @@ func (e *Engine) Plan(ctx context.Context, start, end time.Time, loc *time.Locat
 				Reason:         "Re-adopted existing link via extended properties (SQLite baseline restored)",
 				IsImmutable:    isImmutable,
 				IsPrivate:      isPrivate,
-				BaseAppleHash:  workingEv.ComputeHash(),
+				BaseAppleHash:  rawAppleHash,
 				BaseGoogleHash: existingG.ComputeHash(),
-				BaseTimeHash:   workingEv.TimeHash(),
+				BaseTimeHash:   aEv.TimeHash(),
 			})
 			continue
 		}
@@ -511,8 +497,8 @@ func (e *Engine) Plan(ctx context.Context, start, end time.Time, loc *time.Locat
 			Reason:         createReason,
 			IsImmutable:    isImmutable,
 			IsPrivate:      isPrivate,
-			BaseAppleHash:  workingEv.ComputeHash(),
-			BaseTimeHash:   workingEv.TimeHash(),
+			BaseAppleHash:  rawAppleHash,
+			BaseTimeHash:   aEv.TimeHash(),
 		})
 	}
 
@@ -592,8 +578,7 @@ func (e *Engine) Plan(ctx context.Context, start, end time.Time, loc *time.Locat
 			targetCalURL = e.PrivateCalURL
 			targetCalName = "private"
 			targetReason = "Private event (X prefix) -> routed unmasked to Privat iCloud"
-			cleanSummary := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(gEv.Summary, "X "), "x "))
-			workingEv.Summary = cleanSummary
+			workingEv.Summary = stripXPrefix(gEv.Summary)
 		} else if isXPrefix {
 			rules.ApplyPrivacyMask(workingEv)
 		}
@@ -619,12 +604,17 @@ func (e *Engine) Plan(ctx context.Context, start, end time.Time, loc *time.Locat
 func (e *Engine) Execute(ctx context.Context, plan *SyncPlan, dryRun bool) error {
 	for _, act := range plan.Actions {
 		if act.Type == ActionSkip {
-			// If skip has baseline hashes to record (e.g. initial link), save them
-			if act.Mapping != nil && act.BaseAppleHash != "" {
-				act.Mapping.BaseAppleHash = act.BaseAppleHash
-				act.Mapping.BaseGoogleHash = act.BaseGoogleHash
-				act.Mapping.BaseTimeHash = act.BaseTimeHash
-				_ = e.Store.SaveMapping(act.Mapping)
+			// Persist newly re-adopted or migrated baseline snapshots without touching unchanged mappings
+			if !dryRun && act.Mapping != nil && act.BaseAppleHash != "" {
+				if act.Mapping.ID == 0 ||
+					act.Mapping.BaseAppleHash != act.BaseAppleHash ||
+					act.Mapping.BaseGoogleHash != act.BaseGoogleHash ||
+					act.Mapping.BaseTimeHash != act.BaseTimeHash {
+					act.Mapping.BaseAppleHash = act.BaseAppleHash
+					act.Mapping.BaseGoogleHash = act.BaseGoogleHash
+					act.Mapping.BaseTimeHash = act.BaseTimeHash
+					_ = e.Store.SaveMapping(act.Mapping)
+				}
 			}
 			continue
 		}
@@ -778,4 +768,112 @@ func (e *Engine) Execute(ctx context.Context, plan *SyncPlan, dryRun bool) error
 	}
 
 	return nil
+}
+
+// stripXPrefix removes a leading "X " or "x " marker from a Google event summary.
+func stripXPrefix(summary string) string {
+	s := strings.TrimSpace(summary)
+	if strings.HasPrefix(s, "X ") || strings.HasPrefix(s, "x ") {
+		return strings.TrimSpace(s[2:])
+	}
+	return summary
+}
+
+// isPrivateAppleEvent reports whether the Apple side of a mapping lives in Privat iCloud.
+func (e *Engine) isPrivateAppleEvent(aEv *models.Event, m *storage.EventMapping) bool {
+	if aEv != nil && aEv.AppleCalendar == "private" {
+		return true
+	}
+	return e.PrivateCalURL != "" && m != nil && strings.HasPrefix(m.AppleHref, e.PrivateCalURL)
+}
+
+// eventStartAnchor returns the event's start instant in loc for recurrence alignment.
+func eventStartAnchor(ev *models.Event, loc *time.Location) time.Time {
+	if ev.IsAllDay {
+		t, err := time.ParseInLocation("2006-01-02", ev.StartDate, loc)
+		if err != nil {
+			return time.Time{}
+		}
+		return t
+	}
+	if ev.StartDateTime.IsZero() {
+		return time.Time{}
+	}
+	return ev.StartDateTime.In(loc)
+}
+
+// eventsEquivalent reports whether Apple and Google events represent identical synced state,
+// aligning historical recurring start dates symmetrically onto the later anchor without sliding on today.
+func eventsEquivalent(a, g *models.Event, m *storage.EventMapping, isPrivateCal bool, loc *time.Location) bool {
+	cmpA := a.Clone()
+	cmpG := g.Clone()
+
+	if m.IsImmutable {
+		cmpA.Transparency = "transparent"
+		cmpG.Transparency = "transparent"
+	}
+
+	if len(cmpA.Recurrence) > 0 && len(cmpG.Recurrence) > 0 {
+		aAnchor := eventStartAnchor(cmpA, loc)
+		gAnchor := eventStartAnchor(cmpG, loc)
+		if !aAnchor.IsZero() && !gAnchor.IsZero() {
+			target := aAnchor
+			if gAnchor.After(target) {
+				target = gAnchor
+			}
+			rules.NormalizeToWindow(cmpA, target, loc)
+			rules.NormalizeToWindow(cmpG, target, loc)
+		}
+	}
+
+	if isPrivateCal {
+		if rules.IsPrivatePrefix(cmpG.Summary) {
+			cmpG.Summary = stripXPrefix(cmpG.Summary)
+		}
+	} else if m.IsPrivateMasked || rules.IsPrivatePrefix(cmpG.Summary) {
+		rules.ApplyPrivacyMask(cmpG)
+	}
+
+	return cmpA.ComputeHash() == cmpG.ComputeHash()
+}
+
+// buildGoogleUpdateFromApple projects Apple edits onto Google while preserving Google private fields
+// when masked and normalizing historical recurring start dates onto the active window.
+func buildGoogleUpdateFromApple(aEv, gEv *models.Event, m *storage.EventMapping, start time.Time, loc *time.Location) *models.Event {
+	workingEv := gEv.Clone()
+	if !m.IsPrivateMasked {
+		workingEv.Summary = aEv.Summary
+		workingEv.Description = aEv.Description
+		workingEv.Location = aEv.Location
+	}
+	workingEv.IsAllDay = aEv.IsAllDay
+	workingEv.StartDate = aEv.StartDate
+	workingEv.EndDate = aEv.EndDate
+	workingEv.StartDateTime = aEv.StartDateTime
+	workingEv.EndDateTime = aEv.EndDateTime
+	workingEv.Recurrence = aEv.Recurrence
+
+	if m.IsImmutable {
+		workingEv.Transparency = "transparent"
+	}
+	rules.NormalizeToWindow(workingEv, start, loc)
+	return workingEv
+}
+
+// buildAppleUpdateFromGoogle projects Google edits onto Apple, preserving unmasked titles in
+// Privat iCloud (stripping "X ") and applying full privacy masking in the shared Hjemme calendar.
+func buildAppleUpdateFromGoogle(gEv *models.Event, m *storage.EventMapping, isPrivateCal bool) (*models.Event, bool) {
+	workingEv := gEv.Clone()
+	isPrivate := rules.IsPrivatePrefix(gEv.Summary)
+	if isPrivateCal {
+		if isPrivate {
+			workingEv.Summary = stripXPrefix(gEv.Summary)
+		}
+	} else if isPrivate || m.IsPrivateMasked {
+		rules.ApplyPrivacyMask(workingEv)
+	}
+	workingEv.UID = m.AppleUID
+	workingEv.AppleHref = m.AppleHref
+	workingEv.AppleETag = m.AppleETag
+	return workingEv, isPrivate || m.IsPrivateMasked
 }

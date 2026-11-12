@@ -249,6 +249,9 @@ func main() {
 			fmt.Println("To apply these changes, run with: .\\bin\\calsync.exe -sync")
 		} else {
 			if creates+updates+deletes == 0 {
+				if err := engine.Execute(ctx, plan, false); err != nil {
+					log.Printf("Sync state update error: %v", err)
+				}
 				fmt.Println("\nCalendars are already fully in sync! No actions needed.")
 				return
 			}
