@@ -1,12 +1,45 @@
 package rules
 
 import (
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
 	"calendar-sync/pkg/models"
 )
+
+const PTMaskedSummary = "Crossfit"
+
+var ptSummaryRegex = regexp.MustCompile(`(?i)\bpt\b`)
+
+// IsPTEvent reports whether an event represents a personal training session
+// matching standalone "PT" in the summary (e.g. "PT", "PT 55", "PT-timen")
+// or trainer "Aina Wie Haveland" in the summary or description.
+func IsPTEvent(ev *models.Event) bool {
+	if ev == nil {
+		return false
+	}
+	if ptSummaryRegex.MatchString(ev.Summary) {
+		return true
+	}
+	if strings.Contains(strings.ToLower(ev.Summary), "aina wie haveland") {
+		return true
+	}
+	return strings.Contains(strings.ToLower(ev.Description), "aina wie haveland")
+}
+
+// ApplyPTMask masks a PT event's summary to "Crossfit" and clears description & location.
+// Returns true if PT masking was applied.
+func ApplyPTMask(ev *models.Event) bool {
+	if !IsPTEvent(ev) {
+		return false
+	}
+	ev.Summary = PTMaskedSummary
+	ev.Description = ""
+	ev.Location = ""
+	return true
+}
 
 // IsCustodySchedule checks if an event corresponds to the kid custody rotation
 // Matches: "Guttene til TK", "Guttene til LS"

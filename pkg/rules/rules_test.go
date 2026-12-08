@@ -151,3 +151,54 @@ func TestLoopPrevention(t *testing.T) {
 		t.Errorf("Expected loop prevention to block google-origin event from syncing back to google")
 	}
 }
+
+func TestPTMasking(t *testing.T) {
+	cases := []struct {
+		name        string
+		summary     string
+		description string
+		location    string
+		wantMask    bool
+		wantSummary string
+	}{
+		{"PT exact", "PT", "Notes", "Gym", true, "Crossfit"},
+		{"PT 55", "PT 55", "Notes", "Gym", true, "Crossfit"},
+		{"PT 55 with trainer", "PT 55 - Thor Ingham and Aina Wie Haveland", "Booked", "Crossfit Bryggen", true, "Crossfit"},
+		{"PT-timen", "Thor Ingham, PT-timen er i boks!", "Details", "Studio", true, "Crossfit"},
+		{"Trainer in description", "Trening", "Session with Aina Wie Haveland", "Gym", true, "Crossfit"},
+		{"Trainer in summary", "Økt med aina wie haveland", "", "Gym", true, "Crossfit"},
+		{"Optiker negative", "Optiker", "Checkup", "Town", false, "Optiker"},
+		{"Apotek negative", "Apotek", "Pickup", "Mall", false, "Apotek"},
+		{"September negative", "September review", "Notes", "Office", false, "September review"},
+		{"Crossfit negative", "Crossfit", "WOD", "Box", false, "Crossfit"},
+		{"Family dinner negative", "Family dinner", "Home", "Home", false, "Family dinner"},
+	}
+
+	for _, tc := range cases {
+		ev := &models.Event{
+			Summary:     tc.summary,
+			Description: tc.description,
+			Location:    tc.location,
+			Origin:      "google",
+		}
+		got := ApplyPTMask(ev)
+		if got != tc.wantMask {
+			t.Errorf("[%s] ApplyPTMask = %v, want %v", tc.name, got, tc.wantMask)
+		}
+		if ev.Summary != tc.wantSummary {
+			t.Errorf("[%s] Summary = %q, want %q", tc.name, ev.Summary, tc.wantSummary)
+		}
+		if tc.wantMask {
+			if ev.Description != "" {
+				t.Errorf("[%s] Description = %q, want empty", tc.name, ev.Description)
+			}
+			if ev.Location != "" {
+				t.Errorf("[%s] Location = %q, want empty", tc.name, ev.Location)
+			}
+		} else {
+			if ev.Description != tc.description || ev.Location != tc.location {
+				t.Errorf("[%s] Expected Description and Location to remain unchanged", tc.name)
+			}
+		}
+	}
+}

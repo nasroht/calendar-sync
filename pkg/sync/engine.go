@@ -191,6 +191,44 @@ func (e *Engine) Plan(ctx context.Context, start, end time.Time, loc *time.Locat
 			googleChanged := (currGoogleHash != m.BaseGoogleHash)
 
 			if !appleChanged && !googleChanged {
+				if !isPrivCal && !m.IsImmutable && isGoogleOriginPTEvent(gEv) {
+					needsAppleMask := strings.TrimSpace(aEv.Summary) != rules.PTMaskedSummary ||
+						strings.TrimSpace(aEv.Description) != "" ||
+						strings.TrimSpace(aEv.Location) != ""
+					if needsAppleMask {
+						workingEv, isPrivFlag := buildAppleUpdateFromGoogle(gEv, m, isPrivCal)
+						plan.Actions = append(plan.Actions, &SyncAction{
+							Type:           ActionUpdateInApple,
+							Direction:      "google_to_apple",
+							Event:          workingEv,
+							Mapping:        m,
+							TargetID:       m.AppleUID,
+							Reason:         "Masking PT event to 'Crossfit' in Apple Hjemme",
+							IsImmutable:    m.IsImmutable,
+							IsPrivate:      isPrivFlag,
+							BaseAppleHash:  workingEv.ComputeHash(),
+							BaseGoogleHash: currGoogleHash,
+							BaseTimeHash:   gEv.TimeHash(),
+						})
+						continue
+					}
+					if !m.IsPrivateMasked {
+						plan.Actions = append(plan.Actions, &SyncAction{
+							Type:           ActionSkip,
+							Direction:      "two_way",
+							Event:          gEv,
+							Mapping:        m,
+							TargetID:       m.GoogleID,
+							Reason:         "In sync (PT event already masked; updated privacy flag)",
+							IsImmutable:    m.IsImmutable,
+							IsPrivate:      true,
+							BaseAppleHash:  m.BaseAppleHash,
+							BaseGoogleHash: m.BaseGoogleHash,
+							BaseTimeHash:   m.BaseTimeHash,
+						})
+						continue
+					}
+				}
 				// Neither side changed -> fully in sync
 				plan.Actions = append(plan.Actions, &SyncAction{
 					Type:           ActionSkip,
@@ -525,7 +563,7 @@ func (e *Engine) Plan(ctx context.Context, start, end time.Time, loc *time.Locat
 		if existingA, found := appleByGoogleID[gEv.GoogleID]; found {
 			processedAppleUIDs[existingA.UID] = true
 			processedGoogleIDs[gEv.GoogleID] = true
-			isPrivate := rules.IsPrivatePrefix(gEv.Summary)
+			isPrivate := rules.IsPrivatePrefix(gEv.Summary) || (!e.isPrivateAppleEvent(existingA, nil) && isGoogleOriginPTEvent(gEv))
 			newMapping := &storage.EventMapping{
 				AppleUID:        existingA.UID,
 				AppleHref:       existingA.AppleHref,
@@ -569,6 +607,7 @@ func (e *Engine) Plan(ctx context.Context, start, end time.Time, loc *time.Locat
 		workingEv.Transparency = targetTransparency
 
 		isXPrefix := rules.IsPrivatePrefix(gEv.Summary)
+		isPT := !isXPrefix && isGoogleOriginPTEvent(gEv)
 		targetCalURL := familyURL
 		targetCalName := "family"
 		targetReason := "New Google event to sync to Apple Hjemme"
@@ -581,6 +620,9 @@ func (e *Engine) Plan(ctx context.Context, start, end time.Time, loc *time.Locat
 			workingEv.Summary = stripXPrefix(gEv.Summary)
 		} else if isXPrefix {
 			rules.ApplyPrivacyMask(workingEv)
+		} else if isPT {
+			rules.ApplyPTMask(workingEv)
+			targetReason = "New Google PT event -> masked to 'Crossfit' in Apple Hjemme"
 		}
 
 		plan.Actions = append(plan.Actions, &SyncAction{
@@ -590,7 +632,7 @@ func (e *Engine) Plan(ctx context.Context, start, end time.Time, loc *time.Locat
 			CalendarURL:    targetCalURL,
 			TargetCalendar: targetCalName,
 			Reason:         targetReason,
-			IsPrivate:      isXPrefix,
+			IsPrivate:      isXPrefix || isPT,
 			BaseAppleHash:  workingEv.ComputeHash(),
 			BaseGoogleHash: gEv.ComputeHash(),
 			BaseTimeHash:   gEv.TimeHash(),
@@ -609,10 +651,14 @@ func (e *Engine) Execute(ctx context.Context, plan *SyncPlan, dryRun bool) error
 				if act.Mapping.ID == 0 ||
 					act.Mapping.BaseAppleHash != act.BaseAppleHash ||
 					act.Mapping.BaseGoogleHash != act.BaseGoogleHash ||
-					act.Mapping.BaseTimeHash != act.BaseTimeHash {
+					act.Mapping.BaseTimeHash != act.BaseTimeHash ||
+					act.Mapping.IsPrivateMasked != act.IsPrivate {
 					act.Mapping.BaseAppleHash = act.BaseAppleHash
 					act.Mapping.BaseGoogleHash = act.BaseGoogleHash
 					act.Mapping.BaseTimeHash = act.BaseTimeHash
+					if act.IsPrivate {
+						act.Mapping.IsPrivateMasked = true
+					}
 					_ = e.Store.SaveMapping(act.Mapping)
 				}
 			}
@@ -726,6 +772,8 @@ func (e *Engine) Execute(ctx context.Context, plan *SyncPlan, dryRun bool) error
 			}
 			if act.Mapping != nil {
 				act.Mapping.AppleETag = newETag
+				act.Mapping.Summary = act.Event.Summary
+				act.Mapping.IsPrivateMasked = act.IsPrivate
 				act.Mapping.BaseAppleHash = act.BaseAppleHash
 				act.Mapping.BaseGoogleHash = act.BaseGoogleHash
 				act.Mapping.BaseTimeHash = act.BaseTimeHash
@@ -768,6 +816,11 @@ func (e *Engine) Execute(ctx context.Context, plan *SyncPlan, dryRun bool) error
 	}
 
 	return nil
+}
+
+// isGoogleOriginPTEvent reports whether an event originated in Google Calendar and matches PT masking rules.
+func isGoogleOriginPTEvent(gEv *models.Event) bool {
+	return gEv != nil && gEv.Origin == "google" && rules.IsPTEvent(gEv)
 }
 
 // stripXPrefix removes a leading "X " or "x " marker from a Google event summary.
@@ -830,7 +883,11 @@ func eventsEquivalent(a, g *models.Event, m *storage.EventMapping, isPrivateCal 
 		if rules.IsPrivatePrefix(cmpG.Summary) {
 			cmpG.Summary = stripXPrefix(cmpG.Summary)
 		}
-	} else if m.IsPrivateMasked || rules.IsPrivatePrefix(cmpG.Summary) {
+	} else if rules.IsPrivatePrefix(cmpG.Summary) {
+		rules.ApplyPrivacyMask(cmpG)
+	} else if isGoogleOriginPTEvent(cmpG) {
+		rules.ApplyPTMask(cmpG)
+	} else if m.IsPrivateMasked {
 		rules.ApplyPrivacyMask(cmpG)
 	}
 
@@ -841,7 +898,7 @@ func eventsEquivalent(a, g *models.Event, m *storage.EventMapping, isPrivateCal 
 // when masked and normalizing historical recurring start dates onto the active window.
 func buildGoogleUpdateFromApple(aEv, gEv *models.Event, m *storage.EventMapping, start time.Time, loc *time.Location) *models.Event {
 	workingEv := gEv.Clone()
-	if !m.IsPrivateMasked {
+	if !m.IsPrivateMasked && !isGoogleOriginPTEvent(gEv) {
 		workingEv.Summary = aEv.Summary
 		workingEv.Description = aEv.Description
 		workingEv.Location = aEv.Location
@@ -861,19 +918,24 @@ func buildGoogleUpdateFromApple(aEv, gEv *models.Event, m *storage.EventMapping,
 }
 
 // buildAppleUpdateFromGoogle projects Google edits onto Apple, preserving unmasked titles in
-// Privat iCloud (stripping "X ") and applying full privacy masking in the shared Hjemme calendar.
+// Privat iCloud (stripping "X ") and applying full privacy/PT masking in the shared Hjemme calendar.
 func buildAppleUpdateFromGoogle(gEv *models.Event, m *storage.EventMapping, isPrivateCal bool) (*models.Event, bool) {
 	workingEv := gEv.Clone()
 	isPrivate := rules.IsPrivatePrefix(gEv.Summary)
+	isPT := isGoogleOriginPTEvent(gEv)
 	if isPrivateCal {
 		if isPrivate {
 			workingEv.Summary = stripXPrefix(gEv.Summary)
 		}
-	} else if isPrivate || m.IsPrivateMasked {
+	} else if isPrivate {
+		rules.ApplyPrivacyMask(workingEv)
+	} else if isPT {
+		rules.ApplyPTMask(workingEv)
+	} else if m.IsPrivateMasked {
 		rules.ApplyPrivacyMask(workingEv)
 	}
 	workingEv.UID = m.AppleUID
 	workingEv.AppleHref = m.AppleHref
 	workingEv.AppleETag = m.AppleETag
-	return workingEv, isPrivate || m.IsPrivateMasked
+	return workingEv, isPrivate || (!isPrivateCal && isPT) || m.IsPrivateMasked
 }

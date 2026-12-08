@@ -1478,3 +1478,321 @@ func TestRecurringWindowRoll_NoFalseConcurrentWrites(t *testing.T) {
 		}
 	}
 }
+
+func TestPTMasking_CreateBackfillAndProtectGoogle(t *testing.T) {
+	tmpDir := t.TempDir()
+	store, err := storage.NewStore(filepath.Join(tmpDir, "test_pt_mask.db"))
+	if err != nil {
+		t.Fatalf("Failed to open test store: %v", err)
+	}
+	defer store.Close()
+
+	loc, _ := time.LoadLocation("Europe/Oslo")
+	start := time.Date(2026, 11, 1, 0, 0, 0, 0, loc)
+	end := start.AddDate(0, 0, 180)
+	ctx := context.Background()
+
+	mockApple := NewMockApple()
+	mockGoogle := NewMockGoogle()
+	engine := NewEngine(mockApple, mockGoogle, store, "/calendars/hjemme/", "primary").
+		WithPrivateCalendar("/calendars/private/")
+
+	// 1. Brand new Google PT event -> created in Apple Hjemme as "Crossfit" with cleared details
+	ptNewStart := time.Date(2026, 12, 10, 12, 0, 0, 0, loc)
+	mockGoogle.Events["gid-pt-new"] = &models.Event{
+		GoogleID:      "gid-pt-new",
+		GoogleETag:    "gtag-new",
+		Summary:       "Thor Ingham, PT-timen er i boks!",
+		Description:   "Trainer: Aina Wie Haveland",
+		Location:      "Crossfit Bryggen",
+		StartDateTime: ptNewStart,
+		EndDateTime:   ptNewStart.Add(55 * time.Minute),
+		TimeZone:      "Europe/Oslo",
+		Origin:        "google",
+	}
+
+	// 2. Existing unmasked PT event in Apple Hjemme + Google (IsPrivateMasked=false)
+	ptOldStart := time.Date(2026, 12, 12, 10, 0, 0, 0, loc)
+	oldUID := "calsync-gid-pt-old"
+	oldGID := "gid-pt-old"
+	oldApple := &models.Event{
+		UID:           oldUID,
+		AppleHref:     "/calendars/hjemme/" + oldUID + ".ics",
+		AppleETag:     "atag-old",
+		Summary:       "PT 55 - Thor Ingham and Aina Wie Haveland",
+		Description:   "Booked PT session",
+		Location:      "Crossfit Bryggen",
+		StartDateTime: ptOldStart,
+		EndDateTime:   ptOldStart.Add(55 * time.Minute),
+		TimeZone:      "Europe/Oslo",
+		Origin:        "google",
+		GoogleID:      oldGID,
+		AppleCalendar: "family",
+	}
+	oldGoogle := &models.Event{
+		GoogleID:      oldGID,
+		GoogleETag:    "gtag-old",
+		Summary:       "PT 55 - Thor Ingham and Aina Wie Haveland",
+		Description:   "Booked PT session",
+		Location:      "Crossfit Bryggen",
+		StartDateTime: ptOldStart,
+		EndDateTime:   ptOldStart.Add(55 * time.Minute),
+		TimeZone:      "Europe/Oslo",
+		Origin:        "google",
+	}
+	mockApple.Events[oldUID] = oldApple
+	mockGoogle.Events[oldGID] = oldGoogle
+	_ = store.SaveMapping(&storage.EventMapping{
+		AppleUID:        oldUID,
+		AppleHref:       oldApple.AppleHref,
+		AppleETag:       oldApple.AppleETag,
+		GoogleID:        oldGID,
+		GoogleETag:      oldGoogle.GoogleETag,
+		Summary:         oldApple.Summary,
+		BaseAppleHash:   oldApple.ComputeHash(),
+		BaseGoogleHash:  oldGoogle.ComputeHash(),
+		BaseTimeHash:    oldGoogle.TimeHash(),
+		IsPrivateMasked: false,
+		Status:          "active",
+	})
+
+	// 4. Existing PT event in Privat iCloud -> must stay unmasked
+	privStart := time.Date(2026, 12, 14, 10, 0, 0, 0, loc)
+	privUID := "priv-pt-uid"
+	privGID := "gid-pt-priv"
+	privApple := &models.Event{
+		UID:           privUID,
+		AppleHref:     "/calendars/private/" + privUID + ".ics",
+		AppleETag:     "atag-priv",
+		Summary:       "PT 55 - Thor Ingham and Aina Wie Haveland",
+		Description:   "Private notes",
+		Location:      "Crossfit Bryggen",
+		StartDateTime: privStart,
+		EndDateTime:   privStart.Add(55 * time.Minute),
+		TimeZone:      "Europe/Oslo",
+		Origin:        "apple",
+		AppleCalendar: "private",
+	}
+	privGoogle := &models.Event{
+		GoogleID:      privGID,
+		GoogleETag:    "gtag-priv",
+		UID:           privUID,
+		Summary:       "PT 55 - Thor Ingham and Aina Wie Haveland",
+		Description:   "Private notes",
+		Location:      "Crossfit Bryggen",
+		StartDateTime: privStart,
+		EndDateTime:   privStart.Add(55 * time.Minute),
+		TimeZone:      "Europe/Oslo",
+		Origin:        "apple",
+	}
+	mockApple.Events[privUID] = privApple
+	mockGoogle.Events[privGID] = privGoogle
+	_ = store.SaveMapping(&storage.EventMapping{
+		AppleUID:        privUID,
+		AppleHref:       privApple.AppleHref,
+		AppleETag:       privApple.AppleETag,
+		GoogleID:        privGID,
+		GoogleETag:      privGoogle.GoogleETag,
+		Summary:         privApple.Summary,
+		BaseAppleHash:   privApple.ComputeHash(),
+		BaseGoogleHash:  privGoogle.ComputeHash(),
+		BaseTimeHash:    privGoogle.TimeHash(),
+		IsPrivateMasked: false,
+		Status:          "active",
+	})
+
+	plan1, err := engine.Plan(ctx, start, end, loc)
+	if err != nil {
+		t.Fatalf("Plan1 error: %v", err)
+	}
+
+	var gotCreateNew, gotUpdateOld bool
+	for _, a := range plan1.Actions {
+		switch {
+		case a.Type == ActionCreateInApple && a.Event.GoogleID == "gid-pt-new":
+			gotCreateNew = true
+			if a.Event.Summary != "Crossfit" || a.Event.Description != "" || a.Event.Location != "" || !a.IsPrivate {
+				t.Errorf("Expected new PT create masked to Crossfit with cleared details, got %+v (isPrivate=%v)", a.Event, a.IsPrivate)
+			}
+		case a.Type == ActionUpdateInApple && a.TargetID == oldUID:
+			gotUpdateOld = true
+			if a.Event.Summary != "Crossfit" || a.Event.Description != "" || a.Event.Location != "" || !a.IsPrivate {
+				t.Errorf("Expected old PT backfill masked to Crossfit with cleared details, got %+v (isPrivate=%v)", a.Event, a.IsPrivate)
+			}
+		case a.TargetID == privGID && a.Type != ActionSkip:
+			t.Errorf("Expected Privat iCloud PT event to stay ActionSkip/unmasked, got %s (%s)", a.Type, a.Reason)
+		}
+	}
+	if !gotCreateNew || !gotUpdateOld {
+		t.Fatalf("Missing expected actions: gotCreateNew=%v, gotUpdateOld=%v", gotCreateNew, gotUpdateOld)
+	}
+
+	if err := engine.Execute(ctx, plan1, false); err != nil {
+		t.Fatalf("Execute1 error: %v", err)
+	}
+
+	// Verify Apple Hjemme events are masked, Google & Privat iCloud remain untouched
+	newApple := mockApple.Events["calsync-gid-pt-new"]
+	if newApple == nil || newApple.Summary != "Crossfit" || newApple.Description != "" || newApple.Location != "" {
+		t.Fatalf("New Apple PT event not masked as expected: %+v", newApple)
+	}
+	if mockGoogle.Events["gid-pt-new"].Summary != "Thor Ingham, PT-timen er i boks!" {
+		t.Errorf("Google new PT summary altered: %s", mockGoogle.Events["gid-pt-new"].Summary)
+	}
+	if mockApple.Events[oldUID].Summary != "Crossfit" || mockApple.Events[oldUID].Description != "" || mockApple.Events[oldUID].Location != "" {
+		t.Errorf("Backfilled Apple PT event not masked as expected: %+v", mockApple.Events[oldUID])
+	}
+	if mockGoogle.Events[oldGID].Summary != "PT 55 - Thor Ingham and Aina Wie Haveland" {
+		t.Errorf("Google old PT summary altered: %s", mockGoogle.Events[oldGID].Summary)
+	}
+	if mockApple.Events[privUID].Summary != "PT 55 - Thor Ingham and Aina Wie Haveland" {
+		t.Errorf("Privat iCloud PT summary should remain unmasked, got %s", mockApple.Events[privUID].Summary)
+	}
+
+	mOld, _ := store.GetActiveByGoogleID(oldGID)
+	if mOld == nil || !mOld.IsPrivateMasked {
+		t.Errorf("Expected old PT mapping to have IsPrivateMasked=true, got %+v", mOld)
+	}
+	mNew, _ := store.GetActiveByGoogleID("gid-pt-new")
+	if mNew == nil || !mNew.IsPrivateMasked {
+		t.Errorf("Expected new PT mapping to have IsPrivateMasked=true, got %+v", mNew)
+	}
+
+	// Steady state: Plan 2 must be 100% ActionSkip
+	plan2, err := engine.Plan(ctx, start, end, loc)
+	if err != nil {
+		t.Fatalf("Plan2 error: %v", err)
+	}
+	for _, a := range plan2.Actions {
+		if a.Type != ActionSkip {
+			t.Errorf("Steady-state Plan2 expected ActionSkip, got %s on %s (%s)", a.Type, a.Event.Summary, a.Reason)
+		}
+	}
+
+	// 3. Move the masked Apple Hjemme event in time -> Google updates time only, keeps PT title/desc/loc
+	movedStart := ptOldStart.Add(2 * time.Hour)
+	mockApple.Events[oldUID].StartDateTime = movedStart
+	mockApple.Events[oldUID].EndDateTime = movedStart.Add(55 * time.Minute)
+	mockApple.Events[oldUID].LastModified = ptOldStart.Add(3 * time.Hour)
+
+	plan3, err := engine.Plan(ctx, start, end, loc)
+	if err != nil {
+		t.Fatalf("Plan3 error: %v", err)
+	}
+	var gotMoveGoogle bool
+	for _, a := range plan3.Actions {
+		if a.Type == ActionUpdateInGoogle && a.TargetID == oldGID {
+			gotMoveGoogle = true
+		}
+	}
+	if !gotMoveGoogle {
+		t.Fatalf("Expected ActionUpdateInGoogle when masked Apple PT event moved")
+	}
+	if err := engine.Execute(ctx, plan3, false); err != nil {
+		t.Fatalf("Execute3 error: %v", err)
+	}
+	gMoved := mockGoogle.Events[oldGID]
+	if !gMoved.StartDateTime.Equal(movedStart) {
+		t.Errorf("Expected Google start time updated to %v, got %v", movedStart, gMoved.StartDateTime)
+	}
+	if gMoved.Summary != "PT 55 - Thor Ingham and Aina Wie Haveland" || gMoved.Description != "Booked PT session" || gMoved.Location != "Crossfit Bryggen" {
+		t.Errorf("Google PT details were overwritten: %+v", gMoved)
+	}
+}
+
+func TestPTMasking_AppleOriginNeverMasked(t *testing.T) {
+	tmpDir := t.TempDir()
+	store, err := storage.NewStore(filepath.Join(tmpDir, "test_pt_apple_origin.db"))
+	if err != nil {
+		t.Fatalf("Failed to open test store: %v", err)
+	}
+	defer store.Close()
+
+	loc, _ := time.LoadLocation("Europe/Oslo")
+	start := time.Date(2026, 11, 1, 0, 0, 0, 0, loc)
+	end := start.AddDate(0, 0, 180)
+	ctx := context.Background()
+
+	mockApple := NewMockApple()
+	mockGoogle := NewMockGoogle()
+	engine := NewEngine(mockApple, mockGoogle, store, "/calendars/hjemme/", "primary")
+
+	st := time.Date(2026, 12, 15, 17, 0, 0, 0, loc)
+	appleUID := "apple-pt-uid"
+	mockApple.Events[appleUID] = &models.Event{
+		UID:           appleUID,
+		AppleHref:     "/calendars/hjemme/" + appleUID + ".ics",
+		AppleETag:     "atag-1",
+		Summary:       "PT med venninne",
+		Description:   "SATS session",
+		Location:      "SATS",
+		StartDateTime: st,
+		EndDateTime:   st.Add(1 * time.Hour),
+		TimeZone:      "Europe/Oslo",
+		Origin:        "apple",
+		AppleCalendar: "family",
+	}
+
+	// Plan 1 + Execute 1: syncs Apple -> Google unmasked
+	plan1, err := engine.Plan(ctx, start, end, loc)
+	if err != nil {
+		t.Fatalf("Plan1 error: %v", err)
+	}
+	if len(plan1.Actions) != 1 || plan1.Actions[0].Type != ActionCreateInGoogle {
+		t.Fatalf("Expected 1 ActionCreateInGoogle, got %+v", plan1.Actions)
+	}
+	if err := engine.Execute(ctx, plan1, false); err != nil {
+		t.Fatalf("Execute1 error: %v", err)
+	}
+
+	m, err := store.GetActiveByAppleUID(appleUID)
+	if err != nil || m == nil {
+		t.Fatalf("Expected active mapping for %s", appleUID)
+	}
+	if m.IsPrivateMasked {
+		t.Errorf("Expected IsPrivateMasked=false for Apple-origin PT event")
+	}
+	gEv := mockGoogle.Events[m.GoogleID]
+	if gEv == nil || gEv.Summary != "PT med venninne" || gEv.Origin != "apple" {
+		t.Fatalf("Expected Google event unmasked with origin=apple, got %+v", gEv)
+	}
+
+	// Plan 2: steady state -> must be ActionSkip (NOT ActionUpdateInApple!)
+	plan2, err := engine.Plan(ctx, start, end, loc)
+	if err != nil {
+		t.Fatalf("Plan2 error: %v", err)
+	}
+	if len(plan2.Actions) != 1 || plan2.Actions[0].Type != ActionSkip {
+		t.Fatalf("Expected ActionSkip for Apple-origin PT event on Plan2, got %+v", plan2.Actions)
+	}
+	if mockApple.Events[appleUID].Summary != "PT med venninne" ||
+		mockApple.Events[appleUID].Description != "SATS session" ||
+		mockApple.Events[appleUID].Location != "SATS" {
+		t.Errorf("Apple-origin PT event should remain untouched, got %+v", mockApple.Events[appleUID])
+	}
+
+	// Plan 3: simulate Google-side time edit on that Apple-origin event -> Apple updates time, stays unmasked
+	newStart := st.Add(1 * time.Hour)
+	mockGoogle.Events[m.GoogleID].StartDateTime = newStart
+	mockGoogle.Events[m.GoogleID].EndDateTime = newStart.Add(1 * time.Hour)
+	mockGoogle.Events[m.GoogleID].LastModified = st.Add(2 * time.Hour)
+
+	plan3, err := engine.Plan(ctx, start, end, loc)
+	if err != nil {
+		t.Fatalf("Plan3 error: %v", err)
+	}
+	if len(plan3.Actions) != 1 || plan3.Actions[0].Type != ActionUpdateInApple {
+		t.Fatalf("Expected ActionUpdateInApple, got %+v", plan3.Actions)
+	}
+	if err := engine.Execute(ctx, plan3, false); err != nil {
+		t.Fatalf("Execute3 error: %v", err)
+	}
+	updatedApple := mockApple.Events[appleUID]
+	if updatedApple.Summary != "PT med venninne" || updatedApple.Description != "SATS session" || updatedApple.Location != "SATS" {
+		t.Errorf("Expected Apple-origin PT event to stay unmasked after Google time edit, got %+v", updatedApple)
+	}
+	m2, _ := store.GetActiveByAppleUID(appleUID)
+	if m2 == nil || m2.IsPrivateMasked {
+		t.Errorf("Expected IsPrivateMasked to remain false, got %+v", m2)
+	}
+}
